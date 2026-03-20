@@ -1,0 +1,51 @@
+# Django core
+Django==4.2.17
+djangorestframework==3.15.2
+django-cors-headers==4.3.1
+djangorestframework-simplejwt==5.5.1
+
+# Authentication & security
+PyJWT[crypto]==2.8.0
+cryptography>=42.0.0
+
+# Configuration
+python-decouple==3.8
+python-dotenv>=1.0.0
+
+# Database drivers
+psycopg2-binary>=2.9.11
+
+# HTTP
+requests>=2.31.0
+httpx>=0.27.0
+h2>=4.1.0
+
+# LLM providers (all use direct httpx — no SDK dependencies required)
+# These are kept only if you need their client libraries for other purposes.
+
+# Document processing
+PyPDF2>=3.0.0
+pdfplumber>=0.10.0
+python-docx>=1.1.0
+openpyxl>=3.1.0
+
+# Document conversion
+Pillow>=10.0.0
+pandas>=2.0.0
+markdown>=3.5.0
+html2text>=2020.1.16
+beautifulsoup4>=4.12.0
+PyMuPDF>=1.24.0
+pdf2docx>=0.5.8
+
+# Presentation generation
+python-pptx>=1.0.0
+
+# Utilities
+setuptools>=67.6.1
+
+# Production WSGI Server (Windows-compatible)
+waitress>=2.1.2
+
+# Production static files
+whitenoise>=6.5.0
