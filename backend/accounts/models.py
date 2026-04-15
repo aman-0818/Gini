@@ -49,9 +49,12 @@ class AuditLog(models.Model):
         ('user_quota_changed', 'User Quota Changed'),
         ('user_activated', 'User Activated'),
         ('user_deactivated', 'User Deactivated'),
+        ('user_login', 'User Login'),
         ('admin_login', 'Admin Login'),
         ('permission_granted', 'Permission Granted'),
         ('permission_revoked', 'Permission Revoked'),
+        ('cloud_role_assigned', 'Cloud Role Assigned'),
+        ('cloud_role_revoked', 'Cloud Role Revoked'),
         ('other', 'Other'),
     ]
     
@@ -155,11 +158,40 @@ class User(AbstractUser):
         verbose_name=_('Cost used (USD)')
     )
 
+    CLOUD_ROLE_CHOICES = [
+        ('none', 'None (use default mapping)'),
+        ('cloud_admin', 'Cloud Admin'),
+        ('cloud_operator', 'Cloud Operator'),
+        ('cloud_viewer', 'Cloud Viewer'),
+    ]
+    cloud_role = models.CharField(
+        max_length=20,
+        choices=CLOUD_ROLE_CHOICES,
+        default='none',
+        verbose_name=_('Cloud Automation Role'),
+        help_text=_('Explicit cloud automation role. If None, defaults to cloud_admin for admins, cloud_viewer for users.')
+    )
+
     # Feature flags
     has_document_converter = models.BooleanField(
         default=False,
         verbose_name=_('Document Converter Access'),
         help_text=_('Grant access to the document conversion feature')
+    )
+    has_presentation_creator = models.BooleanField(
+        default=False,
+        verbose_name=_('Presentation Creator Access'),
+        help_text=_('Grant access to the AI presentation creation studio')
+    )
+    PRESENTATION_TIER_CHOICES = [
+        ('pro', 'Pro'),
+        ('gini_pro', 'Gini Pro'),
+    ]
+    presentation_quality_tiers = models.JSONField(
+        default=list,
+        blank=True,
+        verbose_name=_('Presentation Quality Tiers'),
+        help_text=_('List of quality tiers assigned to this user, e.g. ["pro", "gini_pro"]')
     )
 
     # Additional fields can be added here

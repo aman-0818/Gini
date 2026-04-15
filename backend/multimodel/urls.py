@@ -1,4 +1,5 @@
 """
+
 URL configuration for multimodel project.
 
 The `urlpatterns` list routes URLs to views. For more information please see:
@@ -14,6 +15,9 @@ Including another URLconf
     1. Import the include() function: from django.urls import include, path
     2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
 """
+
+
+
 from django.contrib import admin
 from django.urls import path, include
 from django.conf import settings
@@ -22,15 +26,16 @@ from accounts.views import azure_callback_redirect, azure_server_callback
 from rest_framework_simplejwt.views import TokenRefreshView
 
 urlpatterns = [
-    path('admin/', admin.site.urls),
+    path('django-admin/', admin.site.urls),
     path('auth/callback', azure_callback_redirect),
-    path('api/v1/auth/callback/', azure_server_callback),
+    path('auth/microsoft/login/callback/', azure_server_callback),
     path('api/accounts/', include('accounts.urls')),
     path('api/admin/', include('admin_portal.urls')),
     path('api/token/refresh/', TokenRefreshView.as_view(), name='token-refresh'),
     # Health check for nginx / load balancer
     path('api/health/', lambda r: __import__('django.http', fromlist=['JsonResponse']).JsonResponse({'status': 'ok'}), name='health'),
 ]
+
 
 # Serve media uploads in development; nginx handles these in production
 if settings.DEBUG:

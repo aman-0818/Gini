@@ -30,6 +30,8 @@ def _build_session_payload(user: User):
 
 
 def _build_user_payload(user: User):
+    from .cloud_sso import map_user_to_cloud_roles
+    
     return {
         'id': user.id,
         'username': user.username,
@@ -37,9 +39,13 @@ def _build_user_payload(user: User):
         'first_name': user.first_name,
         'last_name': user.last_name,
         'role': user.role,
+        'cloud_role': getattr(user, 'cloud_role', 'none') or 'none',
+        'roles': map_user_to_cloud_roles(user),
         'is_admin': user.is_admin(),
         'is_superuser': user.is_superuser,
         'has_document_converter': user.has_document_converter,
+        'has_presentation_creator': user.has_presentation_creator,
+        'presentation_quality_tiers': user.presentation_quality_tiers or [],
     }
 
 
@@ -410,3 +416,184 @@ class LogoutView(APIView):
             'message': 'Logged out',
             'session': _build_session_payload(user),
         })
+# ============================================================================
+# Cloud Automation SSO Views
+# ============================================================================
+
+@api_view(['POST'])
+@permission_classes([permissions.IsAuthenticated])
+def cloud_sso_token(request):
+    """
+    Generate and return a short-lived JWT token for cloud-automation SSO.
+    
+    Endpoint: POST /api/accounts/cloud-sso-token/
+    Auth: Required (IsAuthenticated)
+    
+    Request: (no body needed, user from auth token)
+    
+    Response:
+    {
+        "token": "eyJ0eXAiOiJKV1QiLCJhbGc...",
+        "expires_at": 1707891234,
+        "expires_in": 120
+    }
+    """
+    try:
+        from .cloud_sso import generate_cloud_sso_token
+        
+        token, exp = generate_cloud_sso_token(request.user)
+        now = int(__import__('time').time())
+        
+        return Response({
+            'token': token,
+            'expires_at': exp,
+            'expires_in': exp - now,
+        })
+    except Exception as e:
+        logger.error(f"Cloud SSO token generation failed: {e}")
+        return Response(
+            {'error': str(e)},
+            status=500
+        )
+
+
+@api_view(['PATCH'])
+@permission_classes([permissions.IsAuthenticated])
+def update_user_cloud_role(request, pk):
+    """
+    Update the cloud-automation role for a specific user.
+
+    Endpoint: PATCH /api/accounts/users/<pk>/cloud-role/
+    Auth: Admin only
+
+    Request body: { "cloud_role": "none" | "cloud_admin" | "cloud_operator" | "cloud_viewer" }
+    """
+    if not request.user.is_admin():
+        return Response({'error': 'Admin access required'}, status=status.HTTP_403_FORBIDDEN)
+
+    try:
+        target_user = User.objects.get(pk=pk)
+    except User.DoesNotExist:
+        return Response({'error': 'User not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    cloud_role = request.data.get('cloud_role')
+    valid_roles = ['none', 'cloud_admin', 'cloud_operator', 'cloud_viewer']
+    if cloud_role not in valid_roles:
+        return Response(
+            {'error': f'Invalid cloud_role. Must be one of: {valid_roles}'},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    old_role = target_user.cloud_role
+    target_user.cloud_role = cloud_role
+    target_user.save(update_fields=['cloud_role', 'updated_at'])
+
+    log_audit_event(
+        action='cloud_role_assigned' if cloud_role != 'none' else 'cloud_role_revoked',
+        performed_by=request.user,
+        action_target=target_user.username,
+        action_target_type='user',
+        description=f"Cloud automation role changed from '{old_role}' to '{cloud_role}' for {target_user.username}",
+        old_value={'cloud_role': old_role},
+        new_value={'cloud_role': cloud_role},
+        request=request
+    )
+
+    # Push role change to Cloud Automation service immediately so the user does
+    # not need to log out and back in for the new role to take effect.
+    # This call is fire-and-forget: a failure is logged but does not block the
+    # response — the role change in Gini has already been committed to the DB.
+    _sync_cloud_role(target_user, cloud_role)
+
+    return Response({
+        'message': f"Cloud role updated to '{cloud_role}'",
+        'user_id': target_user.id,
+        'username': target_user.username,
+        'cloud_role': target_user.cloud_role,
+    })
+
+
+def _sync_cloud_role(user, cloud_role: str):
+    """
+    Notify the Cloud Automation SSO service that this user's cloud role has changed.
+    Called after a successful cloud_role update in Gini.
+
+    The Cloud Automation service exposes POST /api/internal/sync-user-role which
+    updates the cloud_users table. Without this call the user would keep their old
+    role until their next SSO login.
+
+    This is intentionally non-blocking: if the Cloud Automation service is down the
+    role change is still persisted in Gini and will be reflected on next login.
+    """
+    import requests as http_requests
+    from django.conf import settings as dj_settings
+
+    cloud_service_url = getattr(dj_settings, 'CLOUD_SERVICE_URL', '').rstrip('/')
+    internal_token = getattr(dj_settings, 'CLOUD_AUTOMATION_INTERNAL_TOKEN', '')
+    if not cloud_service_url:
+        return
+
+    from .cloud_sso import map_user_to_cloud_roles
+    roles = map_user_to_cloud_roles(user)
+
+    try:
+        resp = http_requests.post(
+            f'{cloud_service_url}/api/internal/sync-user-role',
+            json={
+                'gini_user_id': str(user.id),
+                'email': user.email,
+                'username': user.username,
+                'roles': roles,
+            },
+            headers={'X-Internal-Token': internal_token},
+            timeout=5,
+        )
+        if resp.status_code == 200:
+            logger.info("Cloud role synced for %s → %s", user.username, roles)
+        else:
+            logger.warning(
+                "Cloud role sync returned %d for %s: %s",
+                resp.status_code, user.username, resp.text[:200],
+            )
+    except Exception as exc:
+        logger.warning(
+            "Cloud role sync call failed for %s (non-fatal, will apply on next SSO login): %s",
+            user.username, exc,
+        )
+
+
+@api_view(['GET'])
+@permission_classes([permissions.AllowAny])
+def cloud_jwks(request):
+    """
+    Serve JWKS (JSON Web Key Set) for token verification.
+    
+    Cloud-automation service will fetch this endpoint to get public keys
+    for verifying tokens without needing authentication.
+    
+    Endpoint: GET /api/accounts/.well-known/jwks.json
+    Auth: None (public endpoint)
+    
+    Response:
+    {
+        "keys": [{
+            "kty": "RSA",
+            "use": "sig",
+            "kid": "gini-key-1",
+            "n": "...",
+            "e": "...",
+            "alg": "RS256"
+        }]
+    }
+    """
+    try:
+        from .cloud_sso import get_jwks_dict
+        
+        jwks = get_jwks_dict()
+        return Response(jwks)
+    except Exception as e:
+        logger.error(f"JWKS generation failed: {e}")
+        return Response(
+            {'error': str(e)},
+            status=500
+        )

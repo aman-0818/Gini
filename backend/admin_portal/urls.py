@@ -56,5 +56,30 @@ urlpatterns = [
     path('converter/outputs/', views.converter_get_outputs, name='converter-outputs'),
     path('converter/convert/', views.converter_convert, name='converter-convert'),
     path('converter/history/', views.converter_history, name='converter-history'),
+    path('converter/<int:job_id>/download/', views.converter_download, name='converter-download'),
     path('converter/<int:job_id>/', views.converter_delete, name='converter-delete'),
+
+    # Presentation Creator
+    path('presentations/access/', views.presentation_check_access, name='presentation-access'),
+    path('presentations/outline/', views.presentation_generate_outline, name='presentation-outline'),
+    path('presentations/create/', views.presentation_create, name='presentation-create'),
+    path('presentations/history/', views.presentation_history, name='presentation-history'),
+    path('presentations/<int:job_id>/status/', views.presentation_status, name='presentation-status'),
+    path('presentations/<int:job_id>/download/', views.presentation_download, name='presentation-download'),
+    path('presentations/<int:job_id>/retheme/', views.presentation_retheme, name='presentation-retheme'),
+    path('presentations/<int:job_id>/', views.presentation_delete, name='presentation-delete'),
+
+    # Gamma API Key Management
+    path('gamma/status/', views.gamma_api_status, name='gamma-status'),
+    path('gamma/set/', views.gamma_api_set, name='gamma-set'),
+    path('gamma/delete/', views.gamma_api_delete, name='gamma-delete'),
+
+    # Cloud-automation notifications (admin bell)
+    path('cloud-notifications/receive/', views.cloud_notification_receive, name='cloud-notif-receive'),
+    path('cloud-notifications/', views.cloud_notification_list, name='cloud-notif-list'),
+    path('cloud-notifications/<int:notif_id>/read/', views.cloud_notification_read, name='cloud-notif-read'),
+    # FIX (notification polling): SSE stream replaces 30s setInterval on the frontend.
+    # Frontend uses EventSource('/api/admin/cloud-notifications/stream/') — one persistent
+    # connection instead of 200 requests/minute from 100 admin users.
+    path('cloud-notifications/stream/', views.cloud_notifications_sse, name='cloud-notif-stream'),
 ]

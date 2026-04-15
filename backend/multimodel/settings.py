@@ -45,6 +45,7 @@ INSTALLED_APPS = [
     'rest_framework',
     'rest_framework_simplejwt',
     'corsheaders',
+    'django_celery_results',
     'accounts',
     'admin_portal',
 ]
@@ -94,16 +95,24 @@ DB_PORT = config('DB_PORT', default='')
 
 DATABASES = {
     'default': {
-        'ENGINE': DB_ENGINE,
-        'NAME': DB_NAME,
-        'USER': DB_USER,
-        'PASSWORD': DB_PASSWORD,
-        'HOST': DB_HOST,
-        'PORT': DB_PORT,
-        'CONN_MAX_AGE': 600 if 'postgresql' in DB_ENGINE else 0,
+        'ENGINE': config('DB_ENGINE', default='django.db.backends.postgresql'),
+        'NAME': config('DB_NAME', default='gini_db'),
+        'USER': config('DB_USER', default=''),
+        'PASSWORD': config('DB_PASSWORD', default=''),
+        'HOST': config('DB_HOST', default='127.0.0.1'),
+        'PORT': config('DB_PORT', default='5432'),
+        # FIX (DB connection pooling): CONN_MAX_AGE=60 reuses DB connections
+        # within the same thread/worker for up to 60 seconds.
+        # Previously 600s — too long for multi-process deployments (uvicorn + celery
+        # each hold their own connections, exhausting the DB pool).
+        # 60s is a balance: enough to reuse across most requests, short enough
+        # to release connections during idle periods.
+        'CONN_MAX_AGE': config('DB_CONN_MAX_AGE', default=60, cast=int),
+        'OPTIONS': {
+            'connect_timeout': 10,
+        },
     }
 }
-
 
 # Password validation
 # https://docs.djangoproject.com/en/4.2/ref/settings/#auth-password-validators
@@ -266,6 +275,7 @@ OPENAI_API_KEY = config('OPENAI_API_KEY', default='')
 GEMINI_API_KEY = config('GEMINI_API_KEY', default='')
 CLAUDE_API_KEY = config('CLAUDE_API_KEY', default='')
 HUGGINGFACE_API_KEY = config('HUGGINGFACE_API_KEY', default='')
+GAMMA_API_KEY = config('GAMMA_API_KEY', default='')
 
 # File upload settings
 MAX_UPLOAD_SIZE_MB = config('MAX_UPLOAD_SIZE_MB', default=25, cast=int)
@@ -351,3 +361,94 @@ LOGGING = {
         },
     },
 }
+
+# ============================================================================
+# Cloud Automation SSO Configuration
+# ============================================================================
+GINI_SIGNING_PRIVATE_KEY = config('GINI_SIGNING_PRIVATE_KEY', default='').replace('\\n', '\n')
+GINI_SIGNING_PUBLIC_KEY = config('GINI_SIGNING_PUBLIC_KEY', default='').replace('\\n', '\n')
+GINI_SIGNING_KID = config('GINI_SIGNING_KID', default='gini-key-1')
+
+GINI_BASE_URL = config('GINI_BASE_URL', default='http://localhost:3000')
+CLOUD_AUTOMATION_AUDIENCE = config('CLOUD_AUTOMATION_AUDIENCE', default='cloud-automation')
+CLOUD_SSO_TOKEN_TTL = config('CLOUD_SSO_TOKEN_TTL', default='120', cast=int)
+
+# Shared secret for Cloud-automation → Gini notification webhook
+# Set the same value in Cloud-automation's GINI_NOTIFY_TOKEN env var
+CLOUD_AUTOMATION_NOTIFY_TOKEN = config('CLOUD_AUTOMATION_NOTIFY_TOKEN', default='')
+
+# URL of the Cloud Automation SSO service — used by Gini to push role changes.
+# Example: http://cloud-automation:9000 (Docker internal hostname)
+CLOUD_SERVICE_URL = config('CLOUD_SERVICE_URL', default='')
+
+# Shared secret for Gini → Cloud Automation internal calls (role sync).
+# Must match CLOUD_AUTOMATION_INTERNAL_TOKEN in Cloud-automation's environment.
+CLOUD_AUTOMATION_INTERNAL_TOKEN = config('CLOUD_AUTOMATION_INTERNAL_TOKEN', default='')
+
+# ============================================================================
+# Redis — Distributed Cache
+# FIX: Django ka default in-memory cache sirf ek process mein kaam karta hai.
+#      Multiple uvicorn workers ya Celery workers ke saath har process ki apni
+#      alag cache hoti hai — rate limits, JWKS cache, session data share nahi
+#      hote. Redis ek shared cache provide karta hai sabke liye.
+# ============================================================================
+REDIS_URL = config('REDIS_URL', default='')
+
+# Use Redis cache when REDIS_URL is configured (Docker / production).
+# Fall back to local-memory cache for local dev (no Redis required).
+if REDIS_URL:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+            'LOCATION': REDIS_URL,
+            'OPTIONS': {
+                'db': '1',              # DB 0 = Celery broker, DB 1 = cache
+            },
+            'KEY_PREFIX': 'gini',
+            'TIMEOUT': 300,
+        }
+    }
+else:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+            'LOCATION': 'gini-local',
+            'TIMEOUT': 300,
+        }
+    }
+
+# ============================================================================
+# Celery — Async Task Queue
+# FIX (Synchronous LLM calls + ThreadPoolExecutor):
+#   - Presentation generation was running in _presentation_executor
+#     (in-process ThreadPoolExecutor, max 5 workers, NOT shared across instances).
+#   - Celery moves these jobs to separate worker processes that:
+#     a) Don't block Django request threads
+#     b) Are shared across all backend instances via Redis broker
+#     c) Can be scaled independently (add more celery-worker containers)
+#     d) Persist across backend restarts (jobs survive if Django goes down)
+# ============================================================================
+CELERY_BROKER_URL = config('CELERY_BROKER_URL', default='redis://localhost:6379/0')
+CELERY_RESULT_BACKEND = config('CELERY_RESULT_BACKEND', default='django-db')
+CELERY_ACCEPT_CONTENT = ['json']
+CELERY_TASK_SERIALIZER = 'json'
+CELERY_RESULT_SERIALIZER = 'json'
+CELERY_TIMEZONE = TIME_ZONE
+CELERY_TASK_TRACK_STARTED = True
+
+# Presentation generation can take up to 10 minutes (Gamma polling)
+CELERY_TASK_TIME_LIMIT = 660          # Hard kill after 11 minutes
+CELERY_TASK_SOFT_TIME_LIMIT = 600     # Soft warning at 10 minutes
+
+# Two queues: 'presentations' for long-running jobs, 'default' for everything else
+# This lets you scale presentation workers separately from other tasks
+CELERY_TASK_DEFAULT_QUEUE = 'default'
+CELERY_TASK_QUEUES = {
+    'default': {},
+    'presentations': {},
+}
+
+# Store task results in DB via django-celery-results
+# Presentation job status is tracked in PresentationJob model (not Celery results),
+# but this allows admin to inspect failed tasks from Django admin panel.
+CELERY_RESULT_EXTENDED = True

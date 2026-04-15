@@ -60,6 +60,49 @@ function renderTextSegment(text: string, baseKey: number): ReactNode {
       i++; continue;
     }
 
+    // Markdown table — collect consecutive lines starting with "|"
+    if (t.startsWith('|')) {
+      const tableLines: string[] = [];
+      while (i < lines.length && lines[i].trim().startsWith('|')) {
+        tableLines.push(lines[i].trim());
+        i++;
+      }
+      if (tableLines.length >= 2) {
+        const parseRow = (row: string) =>
+          row.split('|').slice(1, -1).map(cell => cell.trim());
+        const isSeparator = (row: string) => /^\|[\s\-:|\s]+\|$/.test(row);
+        const headers = parseRow(tableLines[0]);
+        const bodyRows = tableLines.slice(2).filter(l => !isSeparator(l)).map(parseRow);
+        elements.push(
+          <div key={k++} className="mt-3 first:mt-0 overflow-x-auto rounded-lg border border-border/40">
+            <table className="w-full text-sm border-collapse">
+              <thead>
+                <tr className="bg-muted/60">
+                  {headers.map((h, hi) => (
+                    <th key={hi} className="px-4 py-2.5 text-left font-semibold text-foreground border-b border-border/40 whitespace-nowrap">
+                      {renderInline(h)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {bodyRows.map((row, ri) => (
+                  <tr key={ri} className={ri % 2 === 0 ? 'bg-background' : 'bg-muted/20'}>
+                    {row.map((cell, ci) => (
+                      <td key={ci} className="px-4 py-2.5 border-b border-border/20 text-muted-foreground leading-relaxed">
+                        {renderInline(cell)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        );
+        continue;
+      }
+    }
+
     // Blockquote — collect consecutive "> " lines
     if (t.startsWith('>')) {
       const bqLines: string[] = [];
@@ -128,7 +171,8 @@ function renderTextSegment(text: string, baseKey: number): ReactNode {
       !/^(-{3,}|\*{3,}|_{3,})$/.test(lines[i].trim()) &&
       !/^[-*+]\s/.test(lines[i].trim()) &&
       !/^\d+\.\s/.test(lines[i].trim()) &&
-      !lines[i].trim().startsWith('>')
+      !lines[i].trim().startsWith('>') &&
+      !lines[i].trim().startsWith('|')
     ) {
       paraLines.push(lines[i]);
       i++;

@@ -10,6 +10,9 @@ import type {
   ConversionJob,
   ConverterFormats,
   ConverterOutputs,
+  PresentationJob,
+  PresentationAccessInfo,
+  PresentationCreateRequest,
 } from '@/types/chat';
 
 // ---------------------------------------------------------------------------
@@ -35,6 +38,11 @@ class ApiService {
   private token: string | null = null;
   private refreshToken: string | null = null;
   private refreshPromise: Promise<string> | null = null;
+  private logoutCallback: (() => void) | null = null;
+
+  setLogoutCallback(cb: () => void) {
+    this.logoutCallback = cb;
+  }
 
   setToken(token: string) {
     this.token = token;
@@ -87,7 +95,9 @@ class ApiService {
         await this.tryRefresh();
         return this.request<T>(endpoint, options, true);
       } catch {
-        /* fall through to error handling */
+        // Refresh token expired — force logout so user isn't stuck in a broken state
+        this.logoutCallback?.();
+        throw new Error('Session expired. Please log in again.');
       }
     }
 
@@ -169,6 +179,10 @@ class ApiService {
 
   async getSessionStatus() {
     return this.request<SessionInfo>('/accounts/session/');
+  }
+
+  async getCurrentUser() {
+    return this.request<any>('/accounts/me/');
   }
 
   async stopSession() {
@@ -570,6 +584,10 @@ class ApiService {
         provider_id: number;
         quota_minutes: number | null;
       }>;
+      hasDocumentConverter?: boolean;
+      hasPresentationCreator?: boolean;
+      presentationQualityTiers?: string[];
+      cloudRole?: 'none' | 'cloud_admin' | 'cloud_operator' | 'cloud_viewer';
     } = {}
   ) {
     const payload: Record<string, unknown> = { ad_id: identifier, role };
@@ -579,6 +597,14 @@ class ApiService {
     if (opts.costQuotaUsd !== undefined)
       payload.cost_quota_usd = opts.costQuotaUsd;
     if (opts.modelQuotas?.length) payload.model_quotas = opts.modelQuotas;
+    if (opts.hasDocumentConverter !== undefined)
+      payload.has_document_converter = opts.hasDocumentConverter;
+    if (opts.hasPresentationCreator !== undefined)
+      payload.has_presentation_creator = opts.hasPresentationCreator;
+    if (opts.presentationQualityTiers !== undefined)
+      payload.presentation_quality_tiers = opts.presentationQualityTiers;
+    if (opts.cloudRole !== undefined)
+      payload.cloud_role = opts.cloudRole;
 
     return this.request<{ message: string; user: any }>('/admin/users/sync/', {
       method: 'POST',
@@ -595,6 +621,8 @@ class ApiService {
       session_quota_minutes?: number | null;
       cost_quota_usd?: number | null;
       has_document_converter?: boolean;
+      has_presentation_creator?: boolean;
+      presentation_quality_tiers?: string[];
       model_quotas?: Array<{
         provider_id: number;
         quota_minutes: number | null;
@@ -606,6 +634,19 @@ class ApiService {
       method: 'PATCH',
       body: JSON.stringify(payload),
     });
+  }
+
+  async updateUserCloudRole(
+    userId: number,
+    cloudRole: 'none' | 'cloud_admin' | 'cloud_operator' | 'cloud_viewer'
+  ) {
+    return this.request<{ message: string; user_id: number; username: string; cloud_role: string }>(
+      `/accounts/users/${userId}/cloud-role/`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ cloud_role: cloudRole }),
+      }
+    );
   }
 
   async deleteUser(userId: number) {
@@ -734,6 +775,120 @@ class ApiService {
       method: 'DELETE',
     });
   }
+
+  // -------------------------------------------------------------------------
+  // Presentation Creator
+  // -------------------------------------------------------------------------
+  async checkPresentationAccess() {
+    return this.request<PresentationAccessInfo>('/admin/presentations/access/');
+  }
+
+  async generatePresentationOutline(data: {
+    prompt: string;
+    slide_count?: number;
+    theme?: string;
+    document_ids?: number[];
+  }) {
+    return this.request<{ outline: string; suggestions: string[]; model_used: string }>(
+      '/admin/presentations/outline/',
+      { method: 'POST', body: JSON.stringify(data) },
+    );
+  }
+
+  async createPresentation(data: PresentationCreateRequest) {
+    return this.request<{ job: PresentationJob }>('/admin/presentations/create/', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async getPresentationStatus(jobId: number) {
+    return this.request<{ job: PresentationJob }>(`/admin/presentations/${jobId}/status/`);
+  }
+
+  async getPresentationHistory() {
+    return this.request<{ presentations: PresentationJob[] }>('/admin/presentations/history/');
+  }
+
+  async downloadPresentation(jobId: number) {
+    return this.request<{ download_url: string; title: string }>(`/admin/presentations/${jobId}/download/`);
+  }
+
+  async deletePresentation(jobId: number) {
+    return this.request<{ success: boolean }>(`/admin/presentations/${jobId}/`, {
+      method: 'DELETE',
+    });
+  }
+
+  async rethemePresentation(jobId: number, theme: string) {
+    return this.request<{ job: PresentationJob }>(`/admin/presentations/${jobId}/retheme/`, {
+      method: 'POST',
+      body: JSON.stringify({ theme }),
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Gamma API Key Management
+  // -------------------------------------------------------------------------
+  async getGammaStatus() {
+    return this.request<{
+      configured: boolean;
+      source: 'db' | 'env' | 'none';
+      key_preview: string;
+      status: { available: boolean; message: string };
+    }>('/admin/gamma/status/');
+  }
+
+  async setGammaApiKey(apiKey: string) {
+    return this.request<{ message: string; key_preview: string; source: string }>('/admin/gamma/set/', {
+      method: 'POST',
+      body: JSON.stringify({ api_key: apiKey }),
+    });
+  }
+
+  async deleteGammaApiKey() {
+    return this.request<{ message: string; deleted: boolean }>('/admin/gamma/delete/', {
+      method: 'DELETE',
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Cloud-automation Notifications (admin bell)
+  // -------------------------------------------------------------------------
+  async getCloudNotifications(unreadOnly = false) {
+    const q = unreadOnly ? '?unread_only=true' : '';
+    return this.request<{
+      notifications: CloudNotification[];
+      unread_count: number;
+    }>(`/admin/cloud-notifications/${q}`);
+  }
+
+  async markCloudNotificationRead(id: number) {
+    return this.request<{ status: string; id?: number }>(`/admin/cloud-notifications/${id}/read/`, {
+      method: 'PATCH',
+    });
+  }
+
+  async markAllCloudNotificationsRead() {
+    return this.request<{ status: string }>('/admin/cloud-notifications/0/read/', {
+      method: 'PATCH',
+    });
+  }
+}
+
+export interface CloudNotification {
+  id: number;
+  source: string;
+  title: string;
+  message: string;
+  severity: 'info' | 'warning' | 'error';
+  request_id: number | null;
+  resource_type: string;
+  resource_name: string;
+  requested_by: string;
+  action: string;
+  is_read: boolean;
+  created_at: string;
 }
 
 export const apiService = new ApiService();

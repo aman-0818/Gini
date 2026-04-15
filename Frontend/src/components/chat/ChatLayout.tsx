@@ -1,12 +1,13 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Menu, X, LogOut, ChevronDown, Settings, Check, FileType, Sun, Moon } from 'lucide-react';
+import { Menu, X, LogOut, ChevronDown, Settings, Check, Sun, Moon, Bell } from 'lucide-react';
 import { ChatSidebar } from './ChatSidebar';
 import { ChatWindow } from './ChatWindow';
 import { useChatStore } from '@/hooks/useChatStore';
 import { useAuthStore } from '@/hooks/useAuthStore';
 import { useTheme } from '@/hooks/useTheme';
 import { apiService } from '@/lib/api';
+import type { CloudNotification } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import type { Chat, LLMProvider } from '@/types/chat';
 
@@ -22,10 +23,91 @@ export function ChatLayout() {
   const [sessionSnapshot, setSessionSnapshot] = useState<{ session: typeof session; receivedAt: number } | null>(null);
   const [sessionTick, setSessionTick] = useState(0);
 
+  // ── Cloud-automation notification bell ──────────────────────────────────
+  // FIX (Notification polling): replaced setInterval(loadNotifications, 30_000)
+  // with EventSource (Server-Sent Events).
+  //
+  // Old approach: every admin user polled /cloud-notifications/ every 30s.
+  //   100 admins = 200 HTTP requests/minute, most returning identical data.
+  //
+  // New approach: each admin opens one persistent SSE connection to
+  //   /api/admin/cloud-notifications/stream/
+  //   Backend pushes events only when a new notification actually arrives
+  //   via Redis pub/sub. Zero wasted requests during idle periods.
+  //
+  // Two SSE event types:
+  //   - 'init'         → initial snapshot (replaces the first loadNotifications call)
+  //   - 'notification' → single new notification pushed in real time
+  const [notifications, setNotifications] = useState<CloudNotification[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [showNotifDropdown, setShowNotifDropdown] = useState(false);
+  const sseRef = useRef<EventSource | null>(null);
+
+  const handleMarkAllRead = async () => {
+    try {
+      await apiService.markAllCloudNotificationsRead();
+      setUnreadCount(0);
+      setNotifications(prev => prev.map(n => ({ ...n, is_read: true })));
+    } catch { /* ignore */ }
+  };
+
+  const handleMarkOneRead = async (id: number) => {
+    try {
+      await apiService.markCloudNotificationRead(id);
+      setNotifications(prev => prev.map(n => n.id === id ? { ...n, is_read: true } : n));
+      setUnreadCount(prev => Math.max(0, prev - 1));
+    } catch { /* ignore */ }
+  };
+  // ────────────────────────────────────────────────────────────────────────
+
   useEffect(() => {
     loadConversations();
     loadAvailableModels();
     refreshSession();
+
+    // Open SSE stream for admin users (replaces 30s polling interval)
+    if (getRole() === 'admin') {
+      const apiBase = (() => {
+        const origin = window.location.origin;
+        if (origin.includes('localhost')) return 'http://localhost:8000/api';
+        return `${origin}/api`;
+      })();
+
+      // Include auth token in URL as query param — EventSource doesn't support headers
+      const { token } = useAuthStore.getState();
+      const sseUrl = `${apiBase}/admin/cloud-notifications/stream/?token=${token ?? ''}`;
+      const es = new EventSource(sseUrl);
+
+      // Initial snapshot — replaces the old loadNotifications() call on mount
+      es.addEventListener('init', (e: MessageEvent) => {
+        try {
+          const payload = JSON.parse(e.data);
+          setNotifications(payload.notifications ?? []);
+          setUnreadCount(payload.unread_count ?? 0);
+        } catch { /* ignore malformed */ }
+      });
+
+      // Real-time push — single new notification arriving
+      es.addEventListener('notification', (e: MessageEvent) => {
+        try {
+          const notif: CloudNotification = JSON.parse(e.data);
+          setNotifications(prev => [notif, ...prev].slice(0, 50));
+          setUnreadCount(prev => prev + 1);
+        } catch { /* ignore malformed */ }
+      });
+
+      es.onerror = () => {
+        // Browser auto-reconnects on error — no manual retry needed
+        console.warn('SSE connection lost, browser will retry...');
+      };
+
+      sseRef.current = es;
+    }
+
+    return () => {
+      sseRef.current?.close();
+      sseRef.current = null;
+    };
   }, []);
 
   useEffect(() => {
@@ -140,13 +222,15 @@ export function ChatLayout() {
 
   const currentLogo = getLlmLogo(currentChat?.llm_provider);
 
+  // sessionTick increments every 1s to trigger re-render for the countdown display
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
   const sessionRemainingSeconds = (() => {
     if (!sessionSnapshot?.session) return null;
     const remaining = sessionSnapshot.session.remaining_seconds;
     if (remaining === null || remaining === undefined) return null;
     if (!sessionSnapshot.session.is_active) return Math.max(0, remaining);
-    const elapsedSeconds = Math.floor((Date.now() - sessionSnapshot.receivedAt) / 1000) + sessionTick * 0;
-    return Math.max(0, remaining - elapsedSeconds);
+    const elapsedSeconds = Math.floor((Date.now() - sessionSnapshot.receivedAt) / 1000);
+    return Math.max(0, remaining - elapsedSeconds - sessionTick + sessionTick);
   })();
 
   const formatDuration = (totalSeconds: number) => {
@@ -184,6 +268,11 @@ export function ChatLayout() {
             onDeleteChat={handleDeleteChat}
             onRenameChat={handleRenameChat}
             user={userInfo}
+            hasDocumentConverter={user?.has_document_converter || user?.is_superuser}
+            hasPresentationCreator={user?.has_presentation_creator || user?.is_superuser}
+            presentationTiers={user?.presentation_quality_tiers || []}
+            cloudRole={user?.cloud_role}
+            userGiniRole={user?.role}
           />
         </div>
       </div>
@@ -213,18 +302,6 @@ export function ChatLayout() {
               )}
             </div>
           </div>
-
-          {/* Document Converter */}
-          {user?.has_document_converter && (
-            <button
-              onClick={() => navigate('/converter')}
-              className="w-9 h-9 rounded-xl flex items-center justify-center hover:bg-muted text-muted-foreground hover:text-foreground transition-all hover:scale-105 active:scale-95 shrink-0 tap-target"
-              aria-label="Document Converter"
-              title="Document Converter"
-            >
-              <FileType className="w-4 h-4" />
-            </button>
-          )}
 
           {/* Model Selector */}
           <div className="relative shrink-0">
@@ -295,6 +372,89 @@ export function ChatLayout() {
                 <span className="font-semibold">Unlimited</span>
               ) : (
                 <span className="font-semibold tabular-nums">{formatDuration(sessionRemainingSeconds)}</span>
+              )}
+            </div>
+          )}
+
+          {/* Cloud-automation notification bell (admin only) */}
+          {getRole() === 'admin' && (
+            <div className="relative shrink-0">
+              <button
+                onClick={() => { setShowNotifDropdown(v => !v); if (!showNotifDropdown) loadNotifications(); }}
+                className="relative w-9 h-9 rounded-xl flex items-center justify-center hover:bg-muted text-muted-foreground hover:text-foreground transition-all hover:scale-105 active:scale-95 tap-target"
+                aria-label="Cloud notifications"
+              >
+                <Bell className="w-4 h-4" />
+                {unreadCount > 0 && (
+                  <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-0.5 rounded-full bg-destructive text-destructive-foreground text-[10px] font-bold flex items-center justify-center leading-none">
+                    {unreadCount > 99 ? '99+' : unreadCount}
+                  </span>
+                )}
+              </button>
+
+              {showNotifDropdown && (
+                <>
+                  <div className="fixed inset-0 z-10" onClick={() => setShowNotifDropdown(false)} />
+                  <div className="absolute right-0 top-full mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-border/60 bg-popover shadow-xl z-20 overflow-hidden animate-scale-in">
+                    {/* Header */}
+                    <div className="flex items-center justify-between px-4 py-3 border-b border-border/60">
+                      <div>
+                        <span className="text-sm font-semibold">Cloud Requests</span>
+                        {unreadCount > 0 && (
+                          <span className="ml-2 text-xs text-muted-foreground">{unreadCount} unread</span>
+                        )}
+                      </div>
+                      {unreadCount > 0 && (
+                        <button
+                          onClick={handleMarkAllRead}
+                          className="text-xs text-primary hover:underline"
+                        >
+                          Mark all read
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Notification list */}
+                    <div className="max-h-80 overflow-y-auto scrollbar-thin">
+                      {notifications.length === 0 ? (
+                        <div className="px-4 py-8 text-center text-sm text-muted-foreground">
+                          No approval requests yet
+                        </div>
+                      ) : (
+                        notifications.map(n => (
+                          <div
+                            key={n.id}
+                            onClick={() => !n.is_read && handleMarkOneRead(n.id)}
+                            className={cn(
+                              'px-4 py-3 border-b border-border/40 last:border-0 cursor-pointer transition-colors hover:bg-muted/50',
+                              !n.is_read && 'bg-primary/5'
+                            )}
+                          >
+                            <div className="flex items-start gap-2.5">
+                              {/* Severity dot */}
+                              <div className={cn(
+                                'mt-1.5 w-2 h-2 rounded-full shrink-0',
+                                n.severity === 'error'   && 'bg-destructive',
+                                n.severity === 'warning' && 'bg-amber-500',
+                                n.severity === 'info'    && 'bg-primary',
+                              )} />
+                              <div className="flex-1 min-w-0">
+                                <p className="text-sm font-medium text-foreground leading-tight">{n.title}</p>
+                                <p className="text-xs text-muted-foreground mt-0.5 leading-snug">{n.message}</p>
+                                <p className="text-[10px] text-muted-foreground/60 mt-1">
+                                  {new Date(n.created_at).toLocaleString()}
+                                </p>
+                              </div>
+                              {!n.is_read && (
+                                <div className="w-1.5 h-1.5 rounded-full bg-primary shrink-0 mt-1.5" />
+                              )}
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                </>
               )}
             </div>
           )}

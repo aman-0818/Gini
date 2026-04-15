@@ -2,10 +2,10 @@ import { useState, useEffect } from 'react';
 import { useAuthStore } from '@/hooks/useAuthStore';
 import { apiService } from '@/lib/api';
 import {
-  UserPlus, Users, Settings, CheckCircle, X, Search,
+  UserPlus, Users, Settings, CheckCircle, Check, X, Search,
   ToggleLeft, ToggleRight, Trash2, Edit2, Key, Shield,
   RefreshCw, Eye, EyeOff, Upload, AlertTriangle,
-  DollarSign, Clock, FileText, Info,
+  DollarSign, Clock, FileText, Info, Sparkles, Cloud,
 } from 'lucide-react';
 import { LogsViewer } from '../admin/LogsViewer';
 import { UsageAnalytics } from '../admin/UsageAnalytics';
@@ -32,6 +32,9 @@ interface UserRow {
   cost_quota_usd?: string | null;
   cost_used_usd?: string;
   has_document_converter?: boolean;
+  has_presentation_creator?: boolean;
+  presentation_quality_tiers?: string[];
+  cloud_role?: 'none' | 'cloud_admin' | 'cloud_operator' | 'cloud_viewer';
 }
 
 interface ModelQuota {
@@ -371,6 +374,10 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
   const [newSessionQuotaHours, setNewSessionQuotaHours] = useState('');
   const [newSessionQuotaMinutes, setNewSessionQuotaMinutes] = useState('');
   const [newCostQuota, setNewCostQuota] = useState('');
+  const [newDocConverter, setNewDocConverter] = useState(false);
+  const [newPresentationCreator, setNewPresentationCreator] = useState(false);
+  const [newPresentationTiers, setNewPresentationTiers] = useState<string[]>([]);
+  const [newCloudRole, setNewCloudRole] = useState<'none' | 'cloud_admin' | 'cloud_operator' | 'cloud_viewer'>('none');
   const [isSearching, setIsSearching] = useState(false);
   const [isSearchAvailable, setIsSearchAvailable] = useState(true);
   const [isAdding, setIsAdding] = useState(false);
@@ -384,6 +391,10 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
   const [editSessionM, setEditSessionM] = useState('');
   const [editCostQuota, setEditCostQuota] = useState('');
   const [editDocConverter, setEditDocConverter] = useState(false);
+  const [editPresentationCreator, setEditPresentationCreator] = useState(false);
+  const [editPresentationTiers, setEditPresentationTiers] = useState<string[]>([]);
+  const [editCloudRole, setEditCloudRole] = useState<'none' | 'cloud_admin' | 'cloud_operator' | 'cloud_viewer'>('none');
+  const [isSavingCloudRole, setIsSavingCloudRole] = useState(false);
   const [editModelQuotas, setEditModelQuotas] = useState<Record<number, string>>({});
   const [isSavingEdit, setIsSavingEdit] = useState(false);
   const [isDeletingUser, setIsDeletingUser] = useState<number | null>(null);
@@ -392,7 +403,7 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
   const [llmForm, setLlmForm] = useState({
     name: '', display_name: '', model_name: '', provider_type: 'openai' as ProviderType,
     api_endpoint: '', api_version: '', api_key_env_var: '', api_key: '', max_tokens: '4096',
-    temperature: '0.2', system_prompt: '', is_active: true,
+    temperature: '0.7', system_prompt: '', is_active: true,
     supports_code: true, supports_document_upload: false, supports_streaming: false,
     input_cost_per_1m: '0', output_cost_per_1m: '0',
   });
@@ -416,11 +427,21 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
   const [editingLlmId, setEditingLlmId] = useState<number | null>(null);
   const [llmEditForm, setLlmEditForm] = useState({
     display_name: '', model_name: '', api_endpoint: '', api_version: '',
-    max_tokens: '4096', temperature: '0.2', system_prompt: '', is_active: true,
+    max_tokens: '4096', temperature: '0.7', system_prompt: '', is_active: true,
     supports_code: true, supports_document_upload: false,
     input_cost_per_1m: '0', output_cost_per_1m: '0',
   });
   const [isSavingLlmEdit, setIsSavingLlmEdit] = useState(false);
+
+  // --- Gamma API Key ---
+  const [gammaStatus, setGammaStatus] = useState<{
+    configured: boolean; source: 'db' | 'env' | 'none'; key_preview: string;
+    status: { available: boolean; message: string };
+  } | null>(null);
+  const [gammaKeyInput, setGammaKeyInput] = useState('');
+  const [showGammaKey, setShowGammaKey] = useState(false);
+  const [isSavingGammaKey, setIsSavingGammaKey] = useState(false);
+  const [isDeletingGammaKey, setIsDeletingGammaKey] = useState(false);
 
   const contentClassName = isModal
     ? 'p-3 sm:p-6 overflow-y-auto max-h-[calc(90vh-120px)]'
@@ -460,11 +481,46 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
     setIsLoadingApiKeys(false);
   };
 
+  const loadGammaStatus = async () => {
+    try {
+      const data = await apiService.getGammaStatus();
+      setGammaStatus(data);
+    } catch (e) { console.error('Failed to load Gamma status:', e); }
+  };
+
+  const handleSetGammaKey = async () => {
+    if (!gammaKeyInput.trim()) return;
+    setIsSavingGammaKey(true);
+    try {
+      await apiService.setGammaApiKey(gammaKeyInput.trim());
+      setGammaKeyInput('');
+      setShowGammaKey(false);
+      setSuccess('Gamma API key saved');
+      loadGammaStatus();
+    } catch (err: any) {
+      setError(err.message || 'Failed to save Gamma key');
+    }
+    setIsSavingGammaKey(false);
+  };
+
+  const handleDeleteGammaKey = async () => {
+    setIsDeletingGammaKey(true);
+    try {
+      await apiService.deleteGammaApiKey();
+      setSuccess('Gamma API key removed');
+      loadGammaStatus();
+    } catch (err: any) {
+      setError(err.message || 'Failed to remove Gamma key');
+    }
+    setIsDeletingGammaKey(false);
+  };
+
   useEffect(() => {
     if (isVisible && user?.role === 'admin') {
       loadUsers();
       loadLLMs();
       loadApiKeyStatus();
+      loadGammaStatus();
     }
   }, [isVisible, user]);
 
@@ -517,12 +573,18 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
         llmPermissions: newRole === 'user' ? selectedLLMs : undefined,
         sessionQuotaMinutes: qp.totalMinutes,
         costQuotaUsd: costVal,
+        hasDocumentConverter: newDocConverter,
+        hasPresentationCreator: newPresentationCreator,
+        presentationQualityTiers: newPresentationCreator ? newPresentationTiers : [],
+        cloudRole: newCloudRole,
       });
       setSuccess('User added successfully!');
       setSearchQuery(''); setSearchResults([]); setSelectedAdUser(null);
       setNewRole('user'); setSelectedLLMs([]);
       setNewSessionQuotaDays(''); setNewSessionQuotaHours(''); setNewSessionQuotaMinutes('');
       setNewCostQuota('');
+      setNewDocConverter(false); setNewPresentationCreator(false);
+      setNewPresentationTiers([]); setNewCloudRole('none');
       setShowAddUser(false);
       loadUsers();
     } catch (err: any) {
@@ -554,6 +616,9 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
     setEditSessionD(days); setEditSessionH(hours); setEditSessionM(minutes);
     setEditCostQuota(u.cost_quota_usd ?? '');
     setEditDocConverter(u.has_document_converter ?? false);
+    setEditPresentationCreator(u.has_presentation_creator ?? false);
+    setEditPresentationTiers(u.presentation_quality_tiers ?? []);
+    setEditCloudRole((u.cloud_role ?? 'none') as 'none' | 'cloud_admin' | 'cloud_operator' | 'cloud_viewer');
     // Init per-model quotas
     const mq: Record<number, string> = {};
     u.model_quotas?.forEach(q => {
@@ -565,6 +630,20 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
   const closeUserEditor = () => {
     setEditingUser(null);
     setExpandedUserId(null);
+  };
+
+  const handleSaveCloudRole = async () => {
+    if (!editingUser) return;
+    setError(''); setSuccess(''); setIsSavingCloudRole(true);
+    try {
+      await apiService.updateUserCloudRole(editingUser.id, editCloudRole);
+      setUsers(prev => prev.map(x => x.id === editingUser.id ? { ...x, cloud_role: editCloudRole } : x));
+      setEditingUser(prev => prev ? { ...prev, cloud_role: editCloudRole } : prev);
+      setSuccess(`Cloud role updated to '${editCloudRole === 'none' ? 'default' : editCloudRole}'`);
+    } catch (err: any) {
+      setError(err.message || 'Failed to update cloud role');
+    }
+    setIsSavingCloudRole(false);
   };
 
   const handleSaveUserUpdates = async () => {
@@ -592,6 +671,8 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
         session_quota_minutes: qp.totalMinutes,
         cost_quota_usd: costVal,
         has_document_converter: editDocConverter,
+        has_presentation_creator: editPresentationCreator,
+        presentation_quality_tiers: editPresentationCreator ? editPresentationTiers : undefined,
         model_quotas: modelQuotaPayload.length > 0 ? modelQuotaPayload : undefined,
       });
       setUsers(prev => prev.map(x => (x.id === res.user.id ? res.user : x)));
@@ -634,7 +715,7 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
         api_version: llmForm.api_version.trim() || undefined,
         api_key_env_var: llmForm.api_key_env_var.trim() || undefined,
         max_tokens: parseInt(llmForm.max_tokens, 10) || 4096,
-        temperature: parseFloat(llmForm.temperature) || 0.2,
+        temperature: isNaN(parseFloat(llmForm.temperature)) ? 0.7 : parseFloat(llmForm.temperature),
         system_prompt: llmForm.system_prompt.trim() || undefined,
         is_active: llmForm.is_active,
         supports_code: llmForm.supports_code,
@@ -655,7 +736,7 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
       setLlmForm({
         name: '', display_name: '', model_name: '', provider_type: 'openai',
         api_endpoint: '', api_version: '', api_key_env_var: '', api_key: '', max_tokens: '4096',
-        temperature: '0.2', system_prompt: '', is_active: true,
+        temperature: '0.7', system_prompt: '', is_active: true,
         supports_code: true, supports_document_upload: false, supports_streaming: false,
         input_cost_per_1m: '0', output_cost_per_1m: '0',
       });
@@ -757,7 +838,7 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
       api_endpoint: llm.api_endpoint || '',
       api_version: llm.api_version || '',
       max_tokens: String(llm.max_tokens || 4096),
-      temperature: String(llm.temperature ?? 0.2),
+      temperature: String(llm.temperature ?? 0.7),
       system_prompt: llm.system_prompt || '',
       is_active: llm.is_active,
       supports_code: llm.supports_code,
@@ -777,7 +858,7 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
         api_endpoint: llmEditForm.api_endpoint.trim() || undefined,
         api_version: llmEditForm.api_version.trim() || undefined,
         max_tokens: parseInt(llmEditForm.max_tokens, 10) || 4096,
-        temperature: parseFloat(llmEditForm.temperature) || 0.2,
+        temperature: isNaN(parseFloat(llmEditForm.temperature)) ? 0.7 : parseFloat(llmEditForm.temperature),
         system_prompt: llmEditForm.system_prompt.trim() || undefined,
         is_active: llmEditForm.is_active,
         supports_code: llmEditForm.supports_code,
@@ -787,12 +868,13 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
       } as any);
       setSuccess('Model updated successfully');
       setEditingLlmId(null);
-      loadLLMs();
-      loadApiKeyStatus();
     } catch (err: any) {
       setError(err.message || 'Failed to update model');
+    } finally {
+      loadLLMs();
+      loadApiKeyStatus();
+      setIsSavingLlmEdit(false);
     }
-    setIsSavingLlmEdit(false);
   };
 
   const handleToggleLlm = async (providerId: number, currentActive: boolean) => {
@@ -915,6 +997,116 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
               <button type="button" onClick={() => setEditDocConverter(!editDocConverter)}
                 className={`relative w-11 h-6 rounded-full transition-colors ${editDocConverter ? 'bg-primary' : 'bg-muted-foreground/30'}`}>
                 <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${editDocConverter ? 'translate-x-5' : ''}`} />
+              </button>
+            </div>
+
+            {/* Presentation Creator Toggle */}
+            <div className="flex items-center justify-between p-3 rounded-lg border bg-muted/20">
+              <div className="flex items-center gap-3">
+                <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-orange-500 to-rose-500 flex items-center justify-center">
+                  <FileText className="w-4 h-4 text-white" />
+                </div>
+                <div>
+                  <p className="text-sm font-medium">Presentation Creator</p>
+                  <p className="text-xs text-muted-foreground">AI-powered multi-model presentations</p>
+                </div>
+              </div>
+              <button type="button" onClick={() => setEditPresentationCreator(!editPresentationCreator)}
+                className={`relative w-11 h-6 rounded-full transition-colors ${editPresentationCreator ? 'bg-primary' : 'bg-muted-foreground/30'}`}>
+                <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${editPresentationCreator ? 'translate-x-5' : ''}`} />
+              </button>
+            </div>
+
+            {/* Presentation Quality Tiers (multi-select) */}
+            {editPresentationCreator && (
+              <div className="ml-11 space-y-2">
+                <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider">Quality Tiers (select one or both)</label>
+                <div className="grid grid-cols-2 gap-2">
+                  {([
+                    { value: 'pro', label: 'Pro', desc: 'GPT + Claude', color: 'amber' },
+                    { value: 'gini_pro', label: 'Gini Pro', desc: 'Gamma AI', color: 'violet' },
+                  ] as const).map(tier => {
+                    const isSelected = editPresentationTiers.includes(tier.value);
+                    return (
+                      <button
+                        key={tier.value}
+                        type="button"
+                        onClick={() => {
+                          setEditPresentationTiers(prev =>
+                            prev.includes(tier.value)
+                              ? prev.filter(t => t !== tier.value)
+                              : [...prev, tier.value]
+                          );
+                        }}
+                        className={`flex items-center gap-2 p-2.5 rounded-lg border text-left transition-all ${
+                          isSelected
+                            ? `bg-${tier.color}-500/10 border-${tier.color}-500/40 text-${tier.color}-600`
+                            : 'border-border/40 hover:bg-muted/50 text-muted-foreground'
+                        }`}
+                      >
+                        <div className={`w-4 h-4 rounded border-2 flex items-center justify-center shrink-0 ${
+                          isSelected ? `border-${tier.color}-500 bg-${tier.color}-500` : 'border-muted-foreground/40'
+                        }`}>
+                          {isSelected && <Check className="w-3 h-3 text-white" />}
+                        </div>
+                        <div>
+                          <span className="text-xs font-semibold">{tier.label}</span>
+                          <span className="text-[10px] opacity-70 ml-1">{tier.desc}</span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Cloud Automation Role */}
+            <div className="p-3 rounded-lg border bg-muted/20 space-y-3">
+              <div className="flex items-center gap-3">
+                <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-sky-500 to-blue-600 flex items-center justify-center shrink-0">
+                  <Cloud className="w-4 h-4 text-white" />
+                </div>
+                <div className="flex-1">
+                  <p className="text-sm font-medium">Cloud Automation Role</p>
+                  <p className="text-xs text-muted-foreground">Controls access level in the Cloud Automation service</p>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {([
+                  { value: 'none', label: 'Default', desc: editingUser?.role === 'admin' ? 'cloud_admin' : 'cloud_viewer' },
+                  { value: 'cloud_admin', label: 'Admin', desc: 'Full access' },
+                  { value: 'cloud_operator', label: 'Operator', desc: 'Create resources' },
+                  { value: 'cloud_viewer', label: 'Viewer', desc: 'Read-only' },
+                ] as const).map(opt => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setEditCloudRole(opt.value)}
+                    className={`flex items-center gap-2 p-2.5 rounded-lg border text-left transition-all ${
+                      editCloudRole === opt.value
+                        ? 'bg-sky-500/10 border-sky-500/40 text-sky-700'
+                        : 'border-border/40 hover:bg-muted/50 text-muted-foreground'
+                    }`}
+                  >
+                    <div className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                      editCloudRole === opt.value ? 'border-sky-500 bg-sky-500' : 'border-muted-foreground/40'
+                    }`}>
+                      {editCloudRole === opt.value && <div className="w-2 h-2 rounded-full bg-white" />}
+                    </div>
+                    <div>
+                      <span className="text-xs font-semibold">{opt.label}</span>
+                      <span className="text-[10px] opacity-70 ml-1">({opt.desc})</span>
+                    </div>
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={handleSaveCloudRole}
+                disabled={isSavingCloudRole || editCloudRole === (editingUser?.cloud_role ?? 'none')}
+                className="w-full py-1.5 rounded-lg text-xs font-semibold bg-sky-500 text-white hover:bg-sky-600 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+              >
+                {isSavingCloudRole ? 'Saving…' : 'Save Cloud Role'}
               </button>
             </div>
 
@@ -1052,7 +1244,7 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
               { id: 'usage',  label: 'Usage',  icon: DollarSign,color: 'text-emerald-500' },
               { id: 'logs',   label: 'Logs',   icon: FileText,  color: 'text-amber-500' },
             ] as const).map(({ id, label, icon: Icon, color }) => (
-              <button key={id} onClick={() => setActiveTab(id)}
+              <button key={id} onClick={() => { setActiveTab(id); setModelFilter(''); setUserFilter(''); }}
                 className={`relative flex items-center gap-2 px-4 py-3 text-sm font-medium transition-all whitespace-nowrap border-b-2 -mb-px ${
                   activeTab === id
                     ? `border-primary text-foreground`
@@ -1138,7 +1330,7 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
                     {adminAccounts.map(account => {
                       const isExpanded = expandedUserId === account.id && editingUser?.id === account.id;
                       return (
-                        <div key={account.id} className="bg-background border border-border rounded-xl overflow-hidden border-l-[3px] border-l-purple-500/60 hover:border-l-purple-500 transition-all hover:shadow-sm">
+                        <div key={account.id} className={`bg-background border border-border rounded-xl overflow-hidden transition-all hover:shadow-sm ${account.is_active ? 'border-l-[3px] border-l-purple-500/60 hover:border-l-purple-500' : 'border-l-[3px] border-l-amber-500/50 hover:border-l-amber-500 opacity-75'}`}>
                           <div className="flex items-center gap-2 sm:gap-3 p-3 sm:p-4">
                             {/* Avatar */}
                             <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-full bg-gradient-to-br from-purple-500 to-violet-600 flex items-center justify-center text-white font-bold text-xs sm:text-sm shrink-0">
@@ -1156,9 +1348,22 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
                             </div>
                             {/* Actions */}
                             <div className="flex items-center gap-1.5 shrink-0">
+                              <button onClick={() => handleToggleUser(account)}
+                                className={`p-1.5 rounded-lg border transition-colors ${account.is_active ? 'border-border hover:bg-amber-500/10 hover:text-amber-600' : 'border-border hover:bg-green-500/10 hover:text-green-600'}`}
+                                title={account.is_active ? 'Disable' : 'Enable'}>
+                                {account.is_active ? <ToggleLeft className="w-4 h-4" /> : <ToggleRight className="w-4 h-4" />}
+                              </button>
                               <button onClick={() => isExpanded ? closeUserEditor() : openUserEditor(account)}
-                                className="p-1.5 rounded-lg border border-border hover:bg-muted transition-colors" title="Edit">
+                                className={`p-1.5 rounded-lg border transition-colors ${isExpanded ? 'border-primary bg-primary/10 text-primary' : 'border-border hover:bg-muted'}`}
+                                title="Edit">
                                 <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                              <button onClick={() => handleDeleteUser(account)} disabled={isDeletingUser === account.id}
+                                className="p-1.5 rounded-lg border border-border hover:bg-destructive/10 hover:text-destructive disabled:opacity-60 transition-colors"
+                                title="Delete">
+                                {isDeletingUser === account.id
+                                  ? <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                  : <Trash2 className="w-3.5 h-3.5" />}
                               </button>
                             </div>
                           </div>
@@ -1216,6 +1421,23 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
                               {account.has_document_converter && (
                                 <span className="text-xs px-1.5 py-0.5 rounded bg-indigo-500/10 text-indigo-600 shrink-0">
                                   <FileText className="w-3 h-3 inline -mt-0.5" /> Converter
+                                </span>
+                              )}
+                              {account.has_presentation_creator && (account.presentation_quality_tiers || []).length > 0 && (
+                                <>
+                                  {(account.presentation_quality_tiers || []).map((tier: string) => (
+                                    <span key={tier} className={`text-xs px-1.5 py-0.5 rounded shrink-0 ${
+                                      tier === 'gini_pro' ? 'bg-violet-500/10 text-violet-600' :
+                                      'bg-amber-500/10 text-amber-600'
+                                    }`}>
+                                      <FileText className="w-3 h-3 inline -mt-0.5" /> {tier === 'gini_pro' ? 'Gini Pro' : 'Pro'}
+                                    </span>
+                                  ))}
+                                </>
+                              )}
+                              {account.has_presentation_creator && (!account.presentation_quality_tiers || account.presentation_quality_tiers.length === 0) && (
+                                <span className="text-xs px-1.5 py-0.5 rounded shrink-0 bg-orange-500/10 text-orange-600">
+                                  <FileText className="w-3 h-3 inline -mt-0.5" /> PPT
                                 </span>
                               )}
                             </div>
@@ -1356,6 +1578,62 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
                   </div>
                   <p className="text-xl sm:text-2xl font-bold text-red-500">{apiKeyProviders.filter(p => p.api_key_source === 'none').length}</p>
                   <p className="text-[10px] sm:text-xs text-muted-foreground font-medium">No Key</p>
+                </div>
+              </div>
+
+              {/* Gamma API Key Management */}
+              <div className="bg-background border border-border rounded-xl p-4 space-y-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-violet-500 to-purple-600 flex items-center justify-center">
+                    <Sparkles className="w-4 h-4 text-white" />
+                  </div>
+                  <div className="flex-1">
+                    <h4 className="text-sm font-semibold flex items-center gap-2">
+                      Gamma API
+                      {gammaStatus?.configured ? (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-green-500/10 text-green-600 border border-green-500/20 font-bold">Active</span>
+                      ) : (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-muted text-muted-foreground font-bold">Not Set</span>
+                      )}
+                    </h4>
+                    <p className="text-xs text-muted-foreground">AI visual engine for Presentation Creator</p>
+                  </div>
+                </div>
+
+                {gammaStatus?.configured && gammaStatus.key_preview && (
+                  <div className="flex items-center gap-2 p-2.5 rounded-lg bg-muted/50 border border-border/40">
+                    <Key className="w-3.5 h-3.5 text-muted-foreground" />
+                    <code className="text-xs font-mono text-muted-foreground flex-1">{gammaStatus.key_preview}</code>
+                    <span className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
+                      gammaStatus.source === 'db' ? 'bg-emerald-500/10 text-emerald-600' : 'bg-amber-500/10 text-amber-600'
+                    }`}>
+                      {gammaStatus.source === 'db' ? 'Encrypted' : '.env'}
+                    </span>
+                    <button onClick={handleDeleteGammaKey} disabled={isDeletingGammaKey}
+                      className="p-1 rounded hover:bg-destructive/10 text-muted-foreground hover:text-destructive transition-colors">
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex gap-2">
+                  <div className="relative flex-1">
+                    <input
+                      type={showGammaKey ? 'text' : 'password'}
+                      value={gammaKeyInput}
+                      onChange={e => setGammaKeyInput(e.target.value)}
+                      placeholder="Paste Gamma API key…"
+                      className="w-full px-3 py-2 pr-8 rounded-lg border bg-background text-sm font-mono focus:outline-none focus:ring-2 focus:ring-ring"
+                    />
+                    <button onClick={() => setShowGammaKey(!showGammaKey)}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground">
+                      {showGammaKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                  <button onClick={handleSetGammaKey} disabled={!gammaKeyInput.trim() || isSavingGammaKey}
+                    className="px-4 py-2 rounded-lg text-xs font-medium bg-primary text-primary-foreground hover:opacity-90 disabled:opacity-50 transition-colors">
+                    {isSavingGammaKey ? 'Saving…' : gammaStatus?.configured ? 'Update' : 'Save Key'}
+                  </button>
                 </div>
               </div>
 
@@ -1855,7 +2133,7 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
                             </div>
                             <div className="bg-background border border-border rounded-lg p-2.5">
                               <p className="text-muted-foreground mb-1 font-medium">Temperature</p>
-                              <span className="font-semibold">{fullLlm?.temperature ?? 0.2}</span>
+                              <span className="font-semibold">{fullLlm?.temperature ?? 0.7}</span>
                             </div>
                             <div className="bg-background border border-border rounded-lg p-2.5">
                               <p className="text-muted-foreground mb-1 font-medium">Input Cost / 1M</p>
@@ -2189,6 +2467,108 @@ export function AdminPanel({ isOpen = false, onClose, variant = 'modal' }: Admin
                     </div>
                   </div>
                 )}
+
+                {/* Document Converter */}
+                <div className="flex items-center justify-between p-3 rounded-xl border bg-muted/20">
+                  <div className="flex items-center gap-3">
+                    <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-indigo-500 to-purple-500 flex items-center justify-center shrink-0">
+                      <FileText className="w-4 h-4 text-white" />
+                    </div>
+                    <div>
+                      <p className="text-sm font-medium">Document Converter</p>
+                      <p className="text-xs text-muted-foreground">Convert documents between formats</p>
+                    </div>
+                  </div>
+                  <button type="button" onClick={() => setNewDocConverter(!newDocConverter)}
+                    className={`relative w-11 h-6 rounded-full transition-colors ${newDocConverter ? 'bg-primary' : 'bg-muted-foreground/30'}`}>
+                    <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${newDocConverter ? 'translate-x-5' : ''}`} />
+                  </button>
+                </div>
+
+                {/* Presentation Creator */}
+                <div className="flex items-center justify-between p-3 rounded-xl border bg-muted/20">
+                  <div className="flex items-center gap-3">
+                    <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-orange-500 to-rose-500 flex items-center justify-center shrink-0">
+                      <Sparkles className="w-4 h-4 text-white" />
+                    </div>
+                    <div>
+                      <p className="text-sm font-medium">Presentation Creator</p>
+                      <p className="text-xs text-muted-foreground">AI-powered multi-model presentations</p>
+                    </div>
+                  </div>
+                  <button type="button" onClick={() => setNewPresentationCreator(!newPresentationCreator)}
+                    className={`relative w-11 h-6 rounded-full transition-colors ${newPresentationCreator ? 'bg-primary' : 'bg-muted-foreground/30'}`}>
+                    <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${newPresentationCreator ? 'translate-x-5' : ''}`} />
+                  </button>
+                </div>
+
+                {/* Presentation Quality Tiers */}
+                {newPresentationCreator && (
+                  <div className="ml-11 space-y-2">
+                    <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">Quality Tiers</label>
+                    <div className="grid grid-cols-2 gap-2">
+                      {([
+                        { value: 'pro', label: 'Pro', desc: 'GPT + Claude', color: 'amber' },
+                        { value: 'gini_pro', label: 'Gini Pro', desc: 'Gamma AI', color: 'violet' },
+                      ] as const).map(tier => {
+                        const isSelected = newPresentationTiers.includes(tier.value);
+                        return (
+                          <button key={tier.value} type="button"
+                            onClick={() => setNewPresentationTiers(prev =>
+                              prev.includes(tier.value) ? prev.filter(t => t !== tier.value) : [...prev, tier.value]
+                            )}
+                            className={`flex items-center gap-2 p-2.5 rounded-lg border text-left transition-all ${isSelected
+                              ? `bg-${tier.color}-500/10 border-${tier.color}-500/40 text-${tier.color}-600`
+                              : 'border-border/40 hover:bg-muted/50 text-muted-foreground'
+                            }`}>
+                            <div className={`w-4 h-4 rounded border-2 flex items-center justify-center shrink-0 ${isSelected ? `border-${tier.color}-500 bg-${tier.color}-500` : 'border-muted-foreground/40'}`}>
+                              {isSelected && <Check className="w-3 h-3 text-white" />}
+                            </div>
+                            <div>
+                              <span className="text-xs font-semibold">{tier.label}</span>
+                              <span className="text-[10px] opacity-70 ml-1">{tier.desc}</span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Cloud Automation Role */}
+                <div className="p-3 rounded-xl border bg-muted/20 space-y-2">
+                  <div className="flex items-center gap-3">
+                    <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-sky-500 to-blue-600 flex items-center justify-center shrink-0">
+                      <Cloud className="w-4 h-4 text-white" />
+                    </div>
+                    <div>
+                      <p className="text-sm font-medium">Cloud Automation Role</p>
+                      <p className="text-xs text-muted-foreground">Access level in the Cloud Automation service</p>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    {([
+                      { value: 'none', label: 'Default', desc: newRole === 'admin' ? 'cloud_admin' : 'cloud_viewer' },
+                      { value: 'cloud_admin', label: 'Admin', desc: 'Full access' },
+                      { value: 'cloud_operator', label: 'Operator', desc: 'Create resources' },
+                      { value: 'cloud_viewer', label: 'Viewer', desc: 'Read-only' },
+                    ] as const).map(opt => (
+                      <button key={opt.value} type="button" onClick={() => setNewCloudRole(opt.value)}
+                        className={`flex items-center gap-2 p-2.5 rounded-lg border text-left transition-all ${newCloudRole === opt.value
+                          ? 'bg-sky-500/10 border-sky-500/40 text-sky-700'
+                          : 'border-border/40 hover:bg-muted/50 text-muted-foreground'
+                        }`}>
+                        <div className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${newCloudRole === opt.value ? 'border-sky-500 bg-sky-500' : 'border-muted-foreground/40'}`}>
+                          {newCloudRole === opt.value && <div className="w-2 h-2 rounded-full bg-white" />}
+                        </div>
+                        <div>
+                          <span className="text-xs font-semibold">{opt.label}</span>
+                          <span className="text-[10px] opacity-70 ml-1">({opt.desc})</span>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
 
                 {/* Submit row */}
                 <div className="flex items-center gap-2.5 pt-1">

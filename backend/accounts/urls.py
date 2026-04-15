@@ -12,7 +12,10 @@ urlpatterns = [
     path('azure/logout/', views.AzureLogoutView.as_view(), name='azure-logout'),
     path('users/', views.UserListView.as_view(), name='user-list'),
     path('users/<int:pk>/', views.UserDetailView.as_view(), name='user-detail'),
+    path('users/<int:pk>/cloud-role/', views.update_user_cloud_role, name='user-cloud-role'),
     path('me/', views.get_current_user, name='current-user'),
+    path('cloud-sso-token/', views.cloud_sso_token, name='cloud-sso-token'),
+    path('.well-known/jwks.json', views.cloud_jwks, name='cloud-jwks'),
 ]
 urlpatterns += [
     path("usage/me/", user_llm_usage_dashboard),

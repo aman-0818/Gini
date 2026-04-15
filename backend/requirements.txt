@@ -20,8 +20,7 @@ requests>=2.31.0
 httpx>=0.27.0
 h2>=4.1.0
 
-# LLM providers (all use direct httpx — no SDK dependencies required)
-# These are kept only if you need their client libraries for other purposes.
+# LLM routing — handles all providers, retry, streaming, and cost calculation
 
 # Document processing
 PyPDF2>=3.0.0
@@ -32,6 +31,7 @@ openpyxl>=3.1.0
 # Document conversion
 Pillow>=10.0.0
 pandas>=2.0.0
+reportlab>=4.0.0
 markdown>=3.5.0
 html2text>=2020.1.16
 beautifulsoup4>=4.12.0
@@ -47,5 +47,15 @@ setuptools>=67.6.1
 # Production WSGI Server (Windows-compatible)
 waitress>=2.1.2
 
+# Production ASGI Server — needed for async views (SSE, WebSocket)
+uvicorn[standard]>=0.30.0
+
 # Production static files
 whitenoise>=6.5.0
+
+# Redis — distributed cache, Celery broker, SSE pub/sub
+redis>=5.0.0
+
+# Celery — async task queue (presentation generation, LLM background jobs)
+celery[redis]>=5.3.0
+django-celery-results>=2.5.0

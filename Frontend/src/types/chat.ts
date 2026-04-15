@@ -70,6 +70,8 @@ export interface LLMProvider {
   temperature?: number;
   system_prompt?: string;
   extra_config?: Record<string, unknown>;
+  input_cost_per_1m?: number;
+  output_cost_per_1m?: number;
 }
 
 export interface ApiKeyProviderStatus {
@@ -136,6 +138,8 @@ export interface User {
   session_started_at?: string | null;
   // Feature flags
   has_document_converter?: boolean;
+  has_presentation_creator?: boolean;
+  presentation_quality_tiers?: string[];
 }
 
 export interface ChatResponse {
@@ -208,4 +212,57 @@ export interface ConverterOutputs {
   input_format: string;
   category: string;
   available_outputs: Record<string, string>;
+}
+
+// Presentation Creator Types
+export type PresentationQualityTier = 'pro' | 'gini_pro';
+export type PresentationJobStatus = 'pending' | 'generating' | 'completed' | 'failed';
+
+export interface PresentationJob {
+  id: number;
+  prompt: string;
+  slide_count: number;
+  theme: string;
+  quality_tier: PresentationQualityTier | string;
+  status: PresentationJobStatus;
+  progress_stage: string;
+  progress_detail: string;
+  title: string;
+  pptx_url: string | null;
+  pptx_theme: string;
+  style_suggestions: string[];
+  models_used: string[];
+  stages_log: string[];
+  actual_slide_count: number | null;
+  gamma_url: string;
+  export_url: string;
+  error_message: string;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface PresentationTheme {
+  id: string;
+  name: string;
+  description: string;
+  preview_colors: string[];
+}
+
+export interface PresentationAccessInfo {
+  has_access: boolean;
+  engines: {
+    gpt: boolean;
+    claude: boolean;
+    gamma: boolean;
+  };
+  themes: PresentationTheme[];
+  pro_available: boolean;
+}
+
+export interface PresentationCreateRequest {
+  prompt: string;
+  slide_count?: number;
+  theme?: string;
+  quality_tier?: PresentationQualityTier;
+  document_ids?: number[];
 }

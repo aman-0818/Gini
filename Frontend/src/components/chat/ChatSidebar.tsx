@@ -1,5 +1,8 @@
-import { Plus, MessageSquare, Search, Trash2, Pencil, Check, X } from 'lucide-react';
+import { Plus, MessageSquare, Search, Trash2, Pencil, Check, X, FileType, Presentation, Cloud } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import { useChatStore } from '@/hooks/useChatStore';
+import { useAuthStore } from '@/hooks/useAuthStore';
+import { apiService } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { formatDistanceToNow } from 'date-fns';
 import { useState, useRef, useEffect } from 'react';
@@ -11,6 +14,11 @@ interface ChatSidebarProps {
   onDeleteChat: (chatId: string) => void;
   onRenameChat: (chatId: string, newTitle: string) => void;
   user: { name: string; email: string };
+  hasDocumentConverter?: boolean;
+  hasPresentationCreator?: boolean;
+  presentationTiers?: string[];
+  cloudRole?: 'none' | 'cloud_admin' | 'cloud_operator' | 'cloud_viewer';
+  userGiniRole?: 'admin' | 'user';
 }
 
 function groupChatsByDate(chats: Chat[]) {
@@ -37,8 +45,10 @@ function groupChatsByDate(chats: Chat[]) {
   return groups.filter((g) => g.chats.length > 0);
 }
 
-export function ChatSidebar({ chats, onNewChat, onDeleteChat, onRenameChat, user }: ChatSidebarProps) {
+export function ChatSidebar({ chats, onNewChat, onDeleteChat, onRenameChat, user, hasDocumentConverter, hasPresentationCreator, presentationTiers, cloudRole, userGiniRole }: ChatSidebarProps) {
   const { currentChatId, setCurrentChat } = useChatStore();
+  const { token } = useAuthStore();
+  const navigate = useNavigate();
   const [searchQuery,    setSearchQuery]   = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [editingChatId,  setEditingChatId]  = useState<string | null>(null);
@@ -108,6 +118,84 @@ export function ChatSidebar({ chats, onNewChat, onDeleteChat, onRenameChat, user
     setConfirmDeleteId(null);
   };
 
+  // Compute effective cloud role:
+  // - Explicit assignment takes priority
+  // - Gini admins get cloud_admin by default if no explicit role
+  // - Regular users with no explicit role get no cloud access
+  const effectiveCloudRole: string | null = (() => {
+    if (cloudRole && cloudRole !== 'none') return cloudRole;
+    if (userGiniRole === 'admin') return 'cloud_admin';
+    return null;
+  })();
+
+  const cloudRoleLabel: Record<string, string> = {
+    cloud_admin:    'Cloud Admin',
+    cloud_operator: 'Cloud Operator',
+    cloud_viewer:   'Cloud Viewer',
+  };
+
+  const cloudRoleBadgeClass: Record<string, string> = {
+    cloud_admin:    'bg-red-500/15 text-red-600',
+    cloud_operator: 'bg-blue-500/15 text-blue-600',
+    cloud_viewer:   'bg-green-500/15 text-green-600',
+  };
+
+  const openCloudAutomation = async () => {
+    if (!token) {
+      alert('Not authenticated');
+      return;
+    }
+
+    // Open the window SYNCHRONOUSLY during the click event (user gesture context).
+    // If we open it after await, popup blockers will block it.
+    const cloudWindow = window.open('', '_blank');
+    if (!cloudWindow) {
+      alert('Popup blocked — please allow popups for this site and try again.');
+      return;
+    }
+    cloudWindow.document.write(
+      '<html><body style="margin:0;min-height:100vh;display:flex;align-items:center;' +
+      'justify-content:center;background:#0f172a;font-family:sans-serif;color:#94a3b8">' +
+      '<p>Authenticating with Cloud Automation\u2026</p></body></html>'
+    );
+
+    try {
+      // Step 1: Get Gini RS256 SSO token (apiService handles expired-token refresh automatically)
+      const { token: rs256Token } = await apiService.request<{ token: string }>(
+        '/accounts/cloud-sso-token/',
+        { method: 'POST' },
+      );
+      if (!rs256Token) throw new Error('No token received from server');
+
+      // Step 2: Exchange RS256 → HS256 via Flask SSO bridge (JSON, no redirect)
+      const ssoResp = await fetch('http://localhost:9000/sso/exchange', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: rs256Token }),
+      });
+
+      if (!ssoResp.ok) {
+        const errJson = await ssoResp.json().catch(() => ({ error: ssoResp.statusText }));
+        throw new Error((errJson as any).error || 'SSO exchange failed');
+      }
+
+      const { access_token: hs256Token } = await ssoResp.json() as { access_token: string };
+      if (!hs256Token) throw new Error('No access token from SSO bridge');
+
+      // Step 3: Navigate the pre-opened window to Cloud portal with token in URL
+      cloudWindow.location.href = `http://localhost:5174/?sso_token=${encodeURIComponent(hs256Token)}`;
+
+    } catch (err) {
+      console.error('Cloud automation SSO failed:', err);
+      const msg = err instanceof Error ? err.message : String(err);
+      cloudWindow.document.write(
+        '<html><body style="margin:0;min-height:100vh;display:flex;align-items:center;' +
+        'justify-content:center;background:#0f172a;font-family:sans-serif;color:#f87171">' +
+        `<p>Error: ${msg}</p></body></html>`
+      );
+    }
+  };
+
   return (
     <aside className="flex flex-col h-full bg-sidebar text-sidebar-foreground">
       {/* Header */}
@@ -129,6 +217,57 @@ export function ChatSidebar({ chats, onNewChat, onDeleteChat, onRenameChat, user
           <Plus className="w-4 h-4" />
           New Chat
         </button>
+
+        {/* Cloud Automation Button — only visible to users with a cloud role */}
+        {effectiveCloudRole && (
+          <button
+            onClick={openCloudAutomation}
+            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 mt-2 rounded-xl border border-sidebar-border bg-sidebar-accent/60 text-sidebar-foreground text-sm font-medium transition-all hover:bg-sidebar-accent hover:shadow-sm"
+            title={`Open Cloud Automation as ${cloudRoleLabel[effectiveCloudRole] ?? effectiveCloudRole}`}
+          >
+            <Cloud className="w-4 h-4 shrink-0" />
+            <span className="truncate">Cloud Automation</span>
+            <span className={`text-[9px] font-bold px-1.5 py-px rounded shrink-0 ${cloudRoleBadgeClass[effectiveCloudRole] ?? 'bg-muted text-muted-foreground'}`}>
+              {cloudRoleLabel[effectiveCloudRole] ?? effectiveCloudRole}
+            </span>
+          </button>
+        )}
+
+        {/* Feature buttons */}
+        {(hasDocumentConverter || hasPresentationCreator) && (
+          <div className="flex gap-2 mt-2">
+            {hasDocumentConverter && (
+              <button
+                onClick={() => navigate('/converter')}
+                className="flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-xl border border-sidebar-border bg-sidebar-accent/60 text-sidebar-foreground text-xs font-medium transition-all hover:bg-sidebar-accent hover:shadow-sm"
+                title="Document Converter"
+              >
+                <FileType className="w-3.5 h-3.5" />
+                <span className="truncate">Converter</span>
+              </button>
+            )}
+            {hasPresentationCreator && (
+              <button
+                onClick={() => navigate('/presentations')}
+                className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border border-sidebar-border bg-sidebar-accent/60 text-sidebar-foreground text-xs font-medium transition-all hover:bg-sidebar-accent hover:shadow-sm"
+                title="Presentation Creator"
+              >
+                <Presentation className="w-3.5 h-3.5" />
+                <span className="truncate">PPT</span>
+                {(presentationTiers || []).includes('gini_pro') && (
+                  <span className="text-[9px] font-bold px-1 py-px rounded bg-violet-500/15 text-violet-600">
+                    Gini Pro
+                  </span>
+                )}
+                {(presentationTiers || []).includes('pro') && !(presentationTiers || []).includes('gini_pro') && (
+                  <span className="text-[9px] font-bold px-1 py-px rounded bg-amber-500/15 text-amber-600">
+                    Pro
+                  </span>
+                )}
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Search */}

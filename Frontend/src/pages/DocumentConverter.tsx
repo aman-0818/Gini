@@ -4,7 +4,7 @@ import {
   ArrowLeft, Upload, Download, FileText, FileSpreadsheet,
   FileImage, Presentation, Trash2, RefreshCw, Check, X,
   Loader2, FileType, AlertCircle, History, Zap, ShieldX,
-  ArrowRight, Clock, ChevronDown, ChevronUp,
+  ArrowRight,
 } from 'lucide-react';
 import { apiService } from '@/lib/api';
 import { cn } from '@/lib/utils';
@@ -124,12 +124,26 @@ export default function DocumentConverter() {
     }
   };
 
-  const handleDownload = (job: ConversionJob) => {
+  const handleDownload = async (job: ConversionJob) => {
     if (!job.output_url) return;
-    const a = document.createElement('a');
-    a.href = job.output_url;
-    a.download = `${job.original_filename.split('.')[0]}.${job.target_format}`;
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    try {
+      const token = apiService.getToken();
+      const res = await fetch(job.output_url, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) throw new Error(`Download failed: ${res.status}`);
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = `${job.original_filename.split('.')[0]}.${job.target_format}`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(blobUrl);
+    } catch (err) {
+      console.error('Download error:', err);
+    }
   };
 
   const handleDelete = async (jobId: number) => {
@@ -419,13 +433,13 @@ export default function DocumentConverter() {
                   </p>
                   <div className="flex items-center gap-2 mt-0.5 text-xs text-muted-foreground">
                     {lastJob.output_file_size && <span>{formatBytes(lastJob.output_file_size)}</span>}
-                    {lastJob.output_file_size && lastJob.input_file_size && (
+                    {lastJob.output_file_size && lastJob.file_size && (
                       <>
                         <span>·</span>
-                        <span className={lastJob.output_file_size < lastJob.input_file_size ? 'text-emerald-500' : 'text-muted-foreground'}>
-                          {lastJob.output_file_size < lastJob.input_file_size
-                            ? `↓ ${Math.round((1 - lastJob.output_file_size / lastJob.input_file_size) * 100)}% smaller`
-                            : `↑ ${Math.round((lastJob.output_file_size / lastJob.input_file_size - 1) * 100)}% larger`}
+                        <span className={lastJob.output_file_size < lastJob.file_size ? 'text-emerald-500' : 'text-muted-foreground'}>
+                          {lastJob.output_file_size < lastJob.file_size
+                            ? `↓ ${Math.round((1 - lastJob.output_file_size / lastJob.file_size) * 100)}% smaller`
+                            : `↑ ${Math.round((lastJob.output_file_size / lastJob.file_size - 1) * 100)}% larger`}
                         </span>
                       </>
                     )}

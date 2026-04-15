@@ -1,28 +1,24 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react'; // useState kept for isInitialized guard
 import { useAuthStore } from '@/hooks/useAuthStore';
 import { LoginPage } from '@/components/auth/LoginPage';
 import { ModelSelector } from '@/components/auth/ModelSelector';
 import { ChatLayout } from '@/components/chat/ChatLayout';
 
 const Index = () => {
-  const { isAuthenticated, user, selectedModel, initializeAuth } = useAuthStore();
+  const { isAuthenticated, selectedModel, initializeAuth } = useAuthStore();
+  const [isInitialized, setIsInitialized] = useState(false);
 
-  // Initialize auth store on mount
   useEffect(() => {
     initializeAuth();
+    setIsInitialized(true);
   }, [initializeAuth]);
 
-  // Not logged in → show login page
-  if (!isAuthenticated) {
-    return <LoginPage />;
-  }
+  if (!isInitialized) return null;
 
-  // Logged in but no model selected → show model selector
-  if (!selectedModel) {
-    return <ModelSelector />;
-  }
+  if (!isAuthenticated) return <LoginPage />;
 
-  // Fully authenticated → show chat (with admin options if admin user)
+  if (!selectedModel) return <ModelSelector />;
+
   return <ChatLayout />;
 };
 

@@ -18,6 +18,7 @@ class UserSerializer(serializers.ModelSerializer):
             'first_name',
             'last_name',
             'role',
+            'cloud_role',
             'ad_id',
             'is_active',
             'date_joined',
@@ -49,6 +50,7 @@ class UserListSerializer(serializers.ModelSerializer):
             'first_name',
             'last_name',
             'role',
+            'cloud_role',
             'ad_id',
             'is_active',
             'date_joined',
@@ -57,6 +59,8 @@ class UserListSerializer(serializers.ModelSerializer):
             'session_remaining_seconds',
             'session_started_at',
             'has_document_converter',
+            'has_presentation_creator',
+            'presentation_quality_tiers',
         )
 
     def get_session_used_seconds(self, obj):

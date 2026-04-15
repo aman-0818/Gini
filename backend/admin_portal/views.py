@@ -4,13 +4,14 @@ Uses the universal LLM engine and per-model hour quotas.
 """
 import json
 import logging
+import os
 import re
 import threading
 import time
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Sum, Count, Q, F
+from django.db.models import Sum, Count, Q, F, Max
 from django.http import StreamingHttpResponse
 from django.utils import timezone
 
@@ -24,6 +25,7 @@ from accounts.logging_utils import log_audit_event
 from .models import (
     LLMProvider, UserLLMPermission, Conversation, Message,
     ConversationSummary, Document, LLMUsageLog, AppConfig, ConversionJob,
+    PresentationJob,
 )
 from .serializers import (
     LLMProviderSerializer, LLMProviderListSerializer, LLMProviderCreateSerializer,
@@ -32,16 +34,22 @@ from .serializers import (
     ChatRequestSerializer, MessageSerializer, DocumentSerializer,
     LLMUsageLogSerializer, AppConfigSerializer, ConversionJobSerializer,
     ConversionRequestSerializer,
+    PresentationJobSerializer, PresentationCreateSerializer, PresentationOutlineSerializer,
 )
 from .llm_engine import call_llm, stream_llm, get_system_prompt
 from .llm_queue import llm_request_queue
-from .services.pptx_generator import generate_pptx, parse_llm_slides, extract_presentation_metadata
+from .services.pptx_generator import generate_pptx, parse_llm_slides, extract_presentation_metadata, get_available_themes
 from .services.document_converter import (
     INPUT_FORMATS, OUTPUT_FORMATS, QUALITY_PRESETS,
     get_file_category, get_available_outputs, convert_document, cleanup_temp_file,
 )
 
 logger = logging.getLogger(__name__)
+
+# FIX (ThreadPoolExecutor removed):
+# _presentation_executor = ThreadPoolExecutor(max_workers=5) — REMOVED.
+# Presentation generation now runs via Celery (admin_portal/tasks.py).
+# See docker-compose.yml: celery-worker service handles all 'presentations' queue jobs.
 
 
 # ===========================================================================
@@ -388,21 +396,19 @@ def admin_user_list(request):
         return Response({'error': 'Access denied'}, status=403)
 
     from accounts.models import User, SessionLog
-    from django.db.models import Prefetch
+    from django.db.models import Prefetch, Count
 
-    # Prefetch recent session logs (last 5 per user) and annotate total count
-    recent_sessions_qs = SessionLog.objects.order_by('-started_at')
+    # Prefetch only last 5 sessions per user + annotate total count in one query
+    recent_sessions_qs = SessionLog.objects.order_by('-started_at')[:5]
     users = User.objects.prefetch_related(
         'llm_permissions__llm_provider',
         Prefetch('session_logs', queryset=recent_sessions_qs, to_attr='_prefetched_sessions'),
-    ).all().order_by('-date_joined')
+    ).annotate(session_total_count=Count('session_logs')).order_by('-date_joined')
 
     result = []
     for u in users:
-        # Use prefetched sessions (take first 5) and count
-        all_sessions = getattr(u, '_prefetched_sessions', [])
-        recent_sessions = all_sessions[:5]
-        session_total = len(all_sessions)
+        recent_sessions = getattr(u, '_prefetched_sessions', [])
+        session_total = u.session_total_count
         perms = u.llm_permissions.all()  # Already prefetched with llm_provider
         perm_names = [p.llm_provider.name for p in perms]
 
@@ -439,6 +445,8 @@ def admin_user_list(request):
             'cost_quota_usd': str(u.cost_quota_usd) if u.cost_quota_usd is not None else None,
             'cost_used_usd': str(u.cost_used_usd) if u.cost_used_usd else '0',
             'has_document_converter': u.has_document_converter,
+            'has_presentation_creator': u.has_presentation_creator,
+            'presentation_quality_tiers': u.presentation_quality_tiers or [],
             'session_logs': [
                 {
                     'id': sl.id,
@@ -545,8 +553,8 @@ def admin_user_sync(request):
                 username=username,
                 email=user_data.get('email') or ad_id if '@' in ad_id else '',
                 ad_id=user_data.get('ad_id') or ad_id,
-                first_name=user_data.get('first_name', ''),
-                last_name=user_data.get('last_name', ''),
+                first_name=user_data.get('first_name') or '',
+                last_name=user_data.get('last_name') or '',
                 role=role,
                 is_active=True,
             )
@@ -581,6 +589,24 @@ def admin_user_sync(request):
             user.cost_quota_usd = Decimal(str(cost_quota_raw)) if cost_quota_raw else None
         except (InvalidOperation, ValueError):
             pass
+
+    # Feature flags
+    has_document_converter = request.data.get('has_document_converter')
+    if has_document_converter is not None:
+        user.has_document_converter = bool(has_document_converter)
+
+    has_presentation_creator = request.data.get('has_presentation_creator')
+    if has_presentation_creator is not None:
+        user.has_presentation_creator = bool(has_presentation_creator)
+
+    presentation_quality_tiers = request.data.get('presentation_quality_tiers')
+    if presentation_quality_tiers is not None:
+        user.presentation_quality_tiers = presentation_quality_tiers
+
+    cloud_role = request.data.get('cloud_role')
+    valid_cloud_roles = ['none', 'cloud_admin', 'cloud_operator', 'cloud_viewer']
+    if cloud_role is not None and cloud_role in valid_cloud_roles:
+        user.cloud_role = cloud_role
 
     user.save()
 
@@ -671,6 +697,13 @@ def admin_user_toggle(request, user_id):
         user.role = data['role']
     if 'has_document_converter' in data:
         user.has_document_converter = data['has_document_converter']
+    if 'has_presentation_creator' in data:
+        user.has_presentation_creator = data['has_presentation_creator']
+    if 'presentation_quality_tiers' in data:
+        tiers = data['presentation_quality_tiers']
+        valid_tiers = {'pro', 'gini_pro'}
+        if isinstance(tiers, list):
+            user.presentation_quality_tiers = [t for t in tiers if t in valid_tiers]
 
     session_quota = _normalize_session_quota_input(data)
     if session_quota is not None:
@@ -779,6 +812,8 @@ def admin_user_toggle(request, user_id):
             'cost_quota_usd': str(user.cost_quota_usd) if user.cost_quota_usd is not None else None,
             'cost_used_usd': str(user.cost_used_usd) if user.cost_used_usd else '0',
             'has_document_converter': user.has_document_converter,
+            'has_presentation_creator': user.has_presentation_creator,
+            'presentation_quality_tiers': user.presentation_quality_tiers or [],
             'session_logs': [
                 {
                     'id': sl.id,
@@ -1165,7 +1200,7 @@ class ConversationListView(generics.ListCreateAPIView):
     def get_queryset(self):
         return Conversation.objects.filter(
             user=self.request.user, is_active=True
-        ).select_related('llm_provider')
+        ).select_related('llm_provider').order_by('-updated_at')[:200]
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
@@ -1197,9 +1232,13 @@ class ConversationDetailView(generics.RetrieveUpdateDestroyAPIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
+        from django.db.models import Prefetch
+        recent_msgs = Message.objects.order_by('-created_at')[:200]
         return Conversation.objects.filter(
             user=self.request.user
-        ).select_related('llm_provider').prefetch_related('messages')
+        ).select_related('llm_provider').prefetch_related(
+            Prefetch('messages', queryset=recent_msgs, to_attr='_recent_messages')
+        )
 
     def perform_destroy(self, instance):
         instance.is_active = False
@@ -1337,8 +1376,12 @@ class ChatView(APIView):
             conversation.title = self._generate_title(message_text)
             conversation.save(update_fields=['title'])
 
-        # --- Auto-summarize if needed ---
-        summarized = self._maybe_summarize(conversation, provider)
+        # --- Auto-summarize in background (avoid blocking the response) ---
+        threading.Thread(
+            target=self._maybe_summarize,
+            args=(conversation, provider),
+            daemon=True,
+        ).start()
 
         # Build response
         response_data = {
@@ -1346,7 +1389,7 @@ class ChatView(APIView):
             'conversation_id': conversation.id,
             'message_id': ai_msg.id,
             'token_count': result.get('usage', {}).get('total_tokens', 0),
-            'summarized': summarized,
+            'summarized': False,
             'pptx_url': pptx_url,
             'style_suggestions': style_suggestions,
             'pptx_theme': pptx_theme,
@@ -1448,18 +1491,11 @@ class ChatView(APIView):
             pass
 
         # --- Smart context window management ---
-        # Rather than blindly sending the last N messages, we calculate an
-        # estimated token budget and include as many recent messages as fit.
-        #
-        # Budget: we target 75% of the provider's max_tokens for history.
-        # This leaves 25% headroom for the new user message and the AI reply.
-        # If the provider has no max_tokens set, we default to a safe 3000-token
-        # window which fits comfortably within all modern LLM context limits.
-        #
-        # Token estimation uses the same word-count heuristic as _estimate_tokens:
-        # words * 1.3 approximates the average GPT-4 tokenizer ratio.
-        # This is not exact but prevents context overflow in practice.
-        max_context_tokens = int((current_provider.max_tokens if current_provider else 4096) * 0.75) or 3000
+        # Fixed 6000 token budget for history — covers ~15-20 normal messages
+        # comfortably without excessive cost. Output headroom (AI reply) is
+        # handled separately by max_tokens on the provider.
+        # Token estimation: words * 1.3 approximates GPT-4 tokenizer ratio.
+        max_context_tokens = 6000
 
         # Fetch the last 50 messages from DB (newest first), then apply token budget below.
         # 50 is a safe upper bound — budget trimming will cut it further if needed.
@@ -1519,8 +1555,10 @@ class ChatView(APIView):
         return msgs
 
     def _estimate_cost(self, provider, prompt_tokens, completion_tokens):
-        """Calculate cost using per-model rates stored in DB (set by admin)."""
-        cost = (prompt_tokens * provider.input_cost_per_1m + completion_tokens * provider.output_cost_per_1m) / 1_000_000
+        cost = (
+            prompt_tokens * provider.input_cost_per_1m
+            + completion_tokens * provider.output_cost_per_1m
+        ) / 1_000_000
         return round(cost, 6)
 
     # ------------------------------------------------------------------
@@ -1607,7 +1645,7 @@ class ChatView(APIView):
         total_tokens = sum(
             m.token_count for m in conversation.messages.all()
         )
-        threshold = provider.max_tokens * 3  # Summarize at 3x max tokens
+        threshold = 18000  # Summarize when conversation exceeds ~18000 tokens
 
         if total_tokens <= threshold:
             return False
@@ -2298,6 +2336,36 @@ def converter_history(request):
     })
 
 
+@api_view(['GET'])
+@permission_classes([permissions.IsAuthenticated])
+def converter_download(request, job_id):
+    """Stream the converted file directly — works regardless of DEBUG/nginx config."""
+    import mimetypes
+    from django.http import FileResponse, Http404
+
+    user = request.user
+    try:
+        job = ConversionJob.objects.get(id=job_id, user=user)
+    except ConversionJob.DoesNotExist:
+        raise Http404
+
+    if job.status != 'completed' or not job.output_file:
+        raise Http404
+
+    file_path = job.output_file.path
+    if not os.path.exists(file_path):
+        raise Http404
+
+    mime_type, _ = mimetypes.guess_type(file_path)
+    response = FileResponse(
+        open(file_path, 'rb'),
+        content_type=mime_type or 'application/octet-stream',
+        as_attachment=True,
+        filename=os.path.basename(file_path),
+    )
+    return response
+
+
 @api_view(['DELETE'])
 @permission_classes([permissions.IsAuthenticated])
 def converter_delete(request, job_id):
@@ -2317,3 +2385,669 @@ def converter_delete(request, job_id):
     
     job.delete()
     return Response({'success': True})
+
+
+# ===========================================================================
+#  Presentation Creator — Multi-Model AI Studio
+# ===========================================================================
+
+@api_view(['GET'])
+@permission_classes([permissions.IsAuthenticated])
+def presentation_check_access(request):
+    """Check if user has access to the Presentation Creator."""
+    has_access = request.user.is_superuser or getattr(request.user, 'has_presentation_creator', False)
+    from .services.gamma_service import is_gamma_available, get_gamma_status
+    from .services.pptx_generator import get_available_themes
+
+    # Check which AI engines are available
+    gpt_available = bool(
+        LLMProvider.objects.filter(
+            provider_type__in=['openai', 'azure_openai', 'azure_ai_foundry'],
+            is_active=True,
+        ).exclude(encrypted_api_key='', api_key_env_var='').exists()
+    )
+    claude_available = bool(
+        LLMProvider.objects.filter(
+            provider_type='anthropic',
+            is_active=True,
+        ).exclude(encrypted_api_key='', api_key_env_var='').exists()
+    )
+
+    return Response({
+        'has_access': has_access,
+        'engines': {
+            'gpt': gpt_available,
+            'claude': claude_available,
+            'gamma': is_gamma_available(),
+        },
+        'themes': get_available_themes() if has_access else [],
+        'pro_available': gpt_available and claude_available,
+    })
+
+
+@api_view(['POST'])
+@permission_classes([permissions.IsAuthenticated])
+def presentation_generate_outline(request):
+    """
+    Stage 0 of Gini Pro: Generate a structured markdown outline via Claude/GPT.
+    The outline is returned to the frontend for user review & editing before
+    being sent to Gamma as a rich creative seed.
+    """
+    user = request.user
+
+    if not user.is_superuser and not getattr(user, 'has_presentation_creator', False):
+        return Response({'error': 'Access denied.'}, status=403)
+
+    serializer = PresentationOutlineSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=400)
+
+    prompt = serializer.validated_data['prompt']
+    slide_count = serializer.validated_data.get('slide_count', 10)
+    theme = serializer.validated_data.get('theme', '')
+    document_ids = serializer.validated_data.get('document_ids', [])
+
+    # Gather document context
+    document_context = None
+    if document_ids:
+        docs = Document.objects.filter(
+            id__in=document_ids,
+            user=user,
+            extraction_status='completed',
+        )
+        texts = [d.extracted_text for d in docs if d.extracted_text]
+        if texts:
+            document_context = '\n\n---\n\n'.join(texts)
+
+    try:
+        from .services.presentation_orchestrator import generate_outline_for_gamma
+        result = generate_outline_for_gamma(
+            prompt,
+            slide_count=slide_count,
+            theme=theme,
+            document_context=document_context,
+        )
+        return Response({
+            'outline': result['outline'],
+            'suggestions': result['suggestions'],
+            'model_used': result['model_used'],
+        })
+    except Exception as e:
+        logger.exception("Outline generation failed")
+        return Response({'error': str(e)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([permissions.IsAuthenticated])
+def presentation_create(request):
+    """Create a new AI-powered presentation."""
+    user = request.user
+
+    # Check access
+    if not user.is_superuser and not getattr(user, 'has_presentation_creator', False):
+        return Response({'error': 'Access denied. Presentation Creator not enabled for your account.'}, status=403)
+
+    serializer = PresentationCreateSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=400)
+
+    prompt = serializer.validated_data['prompt']
+    slide_count = serializer.validated_data.get('slide_count', 10)
+    theme = serializer.validated_data.get('theme', '')
+    quality_tier = serializer.validated_data.get('quality_tier', 'pro')
+    document_ids = serializer.validated_data.get('document_ids', [])
+
+    # Validate quality tier access — superusers bypass, others must have explicit tier permission
+    if not user.is_superuser:
+        allowed_tiers = getattr(user, 'presentation_quality_tiers', []) or []
+        if quality_tier not in allowed_tiers:
+            return Response(
+                {'error': f'Access denied. You do not have access to the "{quality_tier}" tier.'},
+                status=403
+            )
+
+    # Gather document context
+    document_context = None
+    if document_ids:
+        docs = Document.objects.filter(
+            id__in=document_ids,
+            user=user,
+            extraction_status='completed',
+        )
+        texts = [d.extracted_text for d in docs if d.extracted_text]
+        if texts:
+            document_context = '\n\n---\n\n'.join(texts)
+
+    # Create the job record
+    job = PresentationJob.objects.create(
+        user=user,
+        prompt=prompt,
+        document_context=document_context or '',
+        slide_count=slide_count,
+        theme=theme,
+        quality_tier=quality_tier,
+        status='generating',
+        progress_stage='initializing',
+        progress_detail='Setting up AI pipeline...',
+    )
+
+    # Generate title from prompt
+    title = prompt[:60].rsplit(' ', 1)[0] if len(prompt) > 60 else prompt
+    job.title = title
+    job.save(update_fields=['title'])
+
+    # FIX (Synchronous LLM calls + ThreadPoolExecutor):
+    # Old approach: _presentation_executor.submit(_generate)
+    #   - Ran in-process background thread (ThreadPoolExecutor)
+    #   - Thread pool was NOT shared across Django instances
+    #   - Job was lost if backend restarted during generation
+    #
+    # New approach: Celery task via Redis broker
+    #   - Runs in separate celery-worker process (see docker-compose.yml)
+    #   - Shared across all backend instances — one job queue, many workers
+    #   - Job survives backend restarts (persisted in Redis until worker picks it up)
+    #   - Worker can be scaled independently: add more celery-worker containers
+    from .tasks import generate_presentation_task
+    generate_presentation_task.delay(job.pk)
+
+    return Response({
+        'job': PresentationJobSerializer(job, context={'request': request}).data,
+    }, status=201)
+
+
+@api_view(['GET'])
+@permission_classes([permissions.IsAuthenticated])
+def presentation_status(request, job_id):
+    """Get the status/progress of a presentation job."""
+    user = request.user
+    try:
+        job = PresentationJob.objects.get(pk=job_id, user=user)
+    except PresentationJob.DoesNotExist:
+        return Response({'error': 'Presentation not found'}, status=404)
+
+    return Response({
+        'job': PresentationJobSerializer(job, context={'request': request}).data,
+    })
+
+
+@api_view(['GET'])
+@permission_classes([permissions.IsAuthenticated])
+def presentation_history(request):
+    """Get user's presentation creation history."""
+    user = request.user
+    if not user.is_superuser and not getattr(user, 'has_presentation_creator', False):
+        return Response({'error': 'Access denied'}, status=403)
+
+    jobs = PresentationJob.objects.filter(user=user).order_by('-created_at')[:50]
+    return Response({
+        'presentations': PresentationJobSerializer(jobs, many=True, context={'request': request}).data,
+    })
+
+
+@api_view(['GET'])
+@permission_classes([permissions.IsAuthenticated])
+def presentation_download(request, job_id):
+    """Get download URL for a completed presentation."""
+    user = request.user
+    try:
+        job = PresentationJob.objects.get(pk=job_id, user=user, status='completed')
+    except PresentationJob.DoesNotExist:
+        return Response({'error': 'Presentation not found or not ready'}, status=404)
+
+    if job.pptx_file:
+        url = request.build_absolute_uri(job.pptx_file.url)
+        return Response({'download_url': url, 'title': job.title})
+    elif job.gamma_url:
+        return Response({'download_url': job.gamma_url, 'title': job.title})
+
+    return Response({'error': 'No file available'}, status=404)
+
+
+@api_view(['DELETE'])
+@permission_classes([permissions.IsAuthenticated])
+def presentation_delete(request, job_id):
+    """Delete a presentation job and its files."""
+    user = request.user
+    try:
+        job = PresentationJob.objects.get(pk=job_id, user=user)
+    except PresentationJob.DoesNotExist:
+        return Response({'error': 'Presentation not found'}, status=404)
+
+    if job.pptx_file:
+        job.pptx_file.delete(save=False)
+    job.delete()
+    return Response({'success': True})
+
+
+@api_view(['POST'])
+@permission_classes([permissions.IsAuthenticated])
+def presentation_retheme(request, job_id):
+    """Re-apply a different theme to an existing presentation."""
+    user = request.user
+    try:
+        job = PresentationJob.objects.get(pk=job_id, user=user, status='completed')
+    except PresentationJob.DoesNotExist:
+        return Response({'error': 'Presentation not found or not ready'}, status=404)
+
+    new_theme = request.data.get('theme', '')
+    if not new_theme:
+        return Response({'error': 'Theme is required'}, status=400)
+
+    try:
+        slides = parse_llm_slides(job.raw_content)
+        if not slides:
+            return Response({'error': 'Cannot re-theme: no slide data available'}, status=400)
+
+        from django.core.files.base import ContentFile
+        import os
+
+        pptx_path = generate_pptx(slides, title=job.title[:50], theme=new_theme)
+        full_path = os.path.join(settings.MEDIA_ROOT, pptx_path)
+
+        if os.path.exists(full_path):
+            # Delete old file
+            if job.pptx_file:
+                job.pptx_file.delete(save=False)
+            with open(full_path, 'rb') as f:
+                job.pptx_file.save(
+                    os.path.basename(pptx_path),
+                    ContentFile(f.read()),
+                    save=False,
+                )
+            job.pptx_theme = new_theme
+            job.save(update_fields=['pptx_file', 'pptx_theme'])
+
+        return Response({
+            'job': PresentationJobSerializer(job, context={'request': request}).data,
+        })
+    except Exception as e:
+        logger.error("Retheme failed for job %d: %s", job_id, e)
+        return Response({'error': f'Re-theme failed: {str(e)}'}, status=500)
+
+
+# ===========================================================================
+#  Gamma API Key Management (admin only)
+# ===========================================================================
+
+@api_view(['GET'])
+@permission_classes([permissions.IsAuthenticated])
+def gamma_api_status(request):
+    """Get Gamma API configuration status."""
+    if not request.user.is_admin():
+        return Response({'error': 'Access denied'}, status=403)
+
+    from .services.gamma_service import is_gamma_available, get_gamma_status
+    from .encryption import mask_api_key
+
+    # Check if key is in AppConfig (DB)
+    cfg = AppConfig.objects.filter(key='GAMMA_API_KEY').first()
+    has_db_key = False
+    key_preview = ''
+
+    if cfg and cfg.value.strip():
+        has_db_key = True
+        # Try to decrypt for preview
+        if cfg.is_sensitive and len(cfg.value) > 50:
+            try:
+                from .encryption import decrypt_api_key
+                decrypted = decrypt_api_key(cfg.value)
+                if decrypted:
+                    key_preview = mask_api_key(decrypted)
+            except Exception:
+                key_preview = '••••••••'
+        else:
+            key_preview = mask_api_key(cfg.value)
+
+    # Check if key is in .env
+    env_key = getattr(settings, 'GAMMA_API_KEY', '') or ''
+    has_env_key = bool(env_key.strip())
+    if not key_preview and has_env_key:
+        key_preview = mask_api_key(env_key)
+
+    status_info = get_gamma_status()
+
+    return Response({
+        'configured': is_gamma_available(),
+        'source': 'db' if has_db_key else ('env' if has_env_key else 'none'),
+        'key_preview': key_preview,
+        'status': status_info,
+    })
+
+
+@api_view(['POST'])
+@permission_classes([permissions.IsAuthenticated])
+def gamma_api_set(request):
+    """Set or update the Gamma API key (stored encrypted in AppConfig)."""
+    if not request.user.is_admin():
+        return Response({'error': 'Access denied'}, status=403)
+
+    from .encryption import is_encryption_available, encrypt_api_key, mask_api_key
+
+    api_key = request.data.get('api_key', '').strip()
+    if not api_key:
+        return Response({'error': 'api_key is required'}, status=400)
+
+    # Store in AppConfig
+    encrypted_value = api_key
+    is_sensitive = False
+    if is_encryption_available():
+        try:
+            encrypted_value = encrypt_api_key(api_key)
+            is_sensitive = True
+        except Exception as e:
+            logger.warning("Failed to encrypt Gamma key, storing plain: %s", e)
+
+    cfg, created = AppConfig.objects.update_or_create(
+        key='GAMMA_API_KEY',
+        defaults={
+            'value': encrypted_value,
+            'value_type': 'string',
+            'category': 'general',
+            'description': 'Gamma API key for AI presentation visuals',
+            'is_sensitive': is_sensitive,
+        }
+    )
+
+    log_audit_event(
+        action='permission_granted',
+        performed_by=request.user,
+        action_target='GAMMA_API_KEY',
+        action_target_type='api_key',
+        description='Set Gamma API key for Presentation Creator',
+        request=request,
+    )
+
+    return Response({
+        'message': 'Gamma API key saved successfully',
+        'key_preview': mask_api_key(api_key),
+        'source': 'db',
+    })
+
+
+@api_view(['DELETE'])
+@permission_classes([permissions.IsAuthenticated])
+def gamma_api_delete(request):
+    """Remove the Gamma API key from DB."""
+    if not request.user.is_admin():
+        return Response({'error': 'Access denied'}, status=403)
+
+    deleted = AppConfig.objects.filter(key='GAMMA_API_KEY').delete()[0]
+
+    if deleted:
+        log_audit_event(
+            action='permission_revoked',
+            performed_by=request.user,
+            action_target='GAMMA_API_KEY',
+            action_target_type='api_key',
+            description='Removed Gamma API key',
+            request=request,
+        )
+
+    return Response({
+        'message': 'Gamma API key removed' if deleted else 'No key to remove',
+        'deleted': deleted > 0,
+    })
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Cloud Automation Notifications
+#  Cloud-automation backend POSTs here when an operator raises an approval.
+#  Admin users on Gini see them via the notification bell.
+# ─────────────────────────────────────────────────────────────────────────────
+
+from .models import CloudNotification
+from django.utils import timezone as tz
+
+
+@api_view(['POST'])
+@permission_classes([permissions.AllowAny])
+def cloud_notification_receive(request):
+    """
+    Endpoint called by Cloud-automation backend when an approval request is created.
+    Secured by a shared secret token in the X-Cloud-Token header.
+    """
+    from django.conf import settings as dj_settings
+    expected = getattr(dj_settings, 'CLOUD_AUTOMATION_NOTIFY_TOKEN', None)
+    if expected:
+        token = request.headers.get('X-Cloud-Token', '')
+        if token != expected:
+            return Response({'error': 'Unauthorized'}, status=401)
+
+    data = request.data
+    notif = CloudNotification.objects.create(
+        source       = data.get('source', 'cloud-automation'),
+        title        = data.get('title', 'New Approval Request'),
+        message      = data.get('message', ''),
+        severity     = data.get('severity', 'info'),
+        request_id   = data.get('request_id'),
+        resource_type= data.get('resource_type', ''),
+        resource_name= data.get('resource_name', ''),
+        requested_by = data.get('requested_by', ''),
+        action       = data.get('action', ''),
+        extra_data   = data.get('extra_data', {}),
+    )
+
+    # FIX (notification polling): publish to Redis so SSE subscribers get it instantly.
+    # All connected admin clients (cloud_notifications_sse) will receive this event
+    # without polling — zero wasted requests during idle periods.
+    try:
+        import redis as redis_lib
+        _redis_url = getattr(settings, 'REDIS_URL', '')
+        if not _redis_url:
+            raise ValueError("REDIS_URL not configured — skipping pub/sub publish")
+        r = redis_lib.from_url(_redis_url)
+        event_payload = json.dumps({
+            'id':            notif.id,
+            'source':        notif.source,
+            'title':         notif.title,
+            'message':       notif.message,
+            'severity':      notif.severity,
+            'request_id':    notif.request_id,
+            'resource_type': notif.resource_type,
+            'resource_name': notif.resource_name,
+            'requested_by':  notif.requested_by,
+            'action':        notif.action,
+            'is_read':       False,
+            'created_at':    notif.created_at.isoformat(),
+        })
+        r.publish('cloud_notifications', event_payload)
+        r.close()
+    except Exception as pub_err:
+        # Non-fatal: SSE clients will miss this push but can still poll manually
+        logger.warning("Failed to publish notification to Redis: %s", pub_err)
+
+    return Response({'id': notif.id, 'status': 'created'}, status=201)
+
+
+@api_view(['GET'])
+@permission_classes([permissions.IsAuthenticated])
+def cloud_notification_list(request):
+    """
+    List cloud notifications for admin users.
+    Supports ?unread_only=true query param.
+    """
+    if not request.user.is_admin():
+        return Response({'error': 'Access denied'}, status=403)
+
+    unread_only = request.query_params.get('unread_only', 'false').lower() == 'true'
+    qs = CloudNotification.objects.all()
+    if unread_only:
+        qs = qs.filter(is_read=False)
+
+    data = [
+        {
+            'id':            n.id,
+            'source':        n.source,
+            'title':         n.title,
+            'message':       n.message,
+            'severity':      n.severity,
+            'request_id':    n.request_id,
+            'resource_type': n.resource_type,
+            'resource_name': n.resource_name,
+            'requested_by':  n.requested_by,
+            'action':        n.action,
+            'is_read':       n.is_read,
+            'created_at':    n.created_at.isoformat(),
+        }
+        for n in qs[:50]
+    ]
+    unread_count = CloudNotification.objects.filter(is_read=False).count()
+    return Response({'notifications': data, 'unread_count': unread_count})
+
+
+@api_view(['PATCH'])
+@permission_classes([permissions.IsAuthenticated])
+def cloud_notification_read(request, notif_id):
+    """
+    Mark a specific notification as read. Pass notif_id=0 to mark ALL as read.
+    """
+    if not request.user.is_admin():
+        return Response({'error': 'Access denied'}, status=403)
+
+    if notif_id == 0:
+        CloudNotification.objects.filter(is_read=False).update(
+            is_read=True, read_at=tz.now()
+        )
+        return Response({'status': 'all marked read'})
+
+    try:
+        n = CloudNotification.objects.get(id=notif_id)
+        n.is_read = True
+        n.read_at = tz.now()
+        n.save(update_fields=['is_read', 'read_at'])
+        return Response({'status': 'read', 'id': notif_id})
+    except CloudNotification.DoesNotExist:
+        return Response({'error': 'Not found'}, status=404)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Cloud Notifications — Server-Sent Events (SSE) stream
+#
+#  FIX (Notification polling):
+#  Old approach: Frontend setInterval(loadNotifications, 30_000)
+#    - 100 admin users → 200 HTTP requests/minute to this endpoint, all the time.
+#    - Each request opens a DB connection, runs a query, returns ~50 rows.
+#    - Most of the time the result is identical to the previous poll (no new notifs).
+#
+#  New approach: SSE (Server-Sent Events)
+#    - Frontend opens ONE persistent connection to this endpoint (EventSource).
+#    - Backend pushes a JSON event ONLY when a new notification arrives.
+#    - Zero DB queries during idle periods.
+#    - Redis pub/sub carries the event from cloud_notification_receive → here.
+#
+#  Requirements:
+#    - Redis must be running (see docker-compose.yml).
+#    - Backend must run under ASGI (uvicorn) — SSE is a streaming response
+#      and WSGI/waitress holds a thread per open connection (bad at scale).
+#      Under uvicorn async, open SSE connections don't consume threads.
+# ─────────────────────────────────────────────────────────────────────────────
+
+def cloud_notifications_sse(request):
+    """
+    SSE endpoint: push cloud notifications to admin clients in real time.
+    Frontend connects once; backend pushes events as they arrive via Redis pub/sub.
+    Connection stays open until the client disconnects.
+
+    Auth note: EventSource (browser SSE API) does not support custom headers,
+    so we accept the JWT via ?token= query parameter and validate it manually.
+    """
+    from rest_framework_simplejwt.tokens import AccessToken
+    from rest_framework_simplejwt.exceptions import TokenError
+    from accounts.models import User
+    from django.http import HttpResponseForbidden
+
+    # Validate JWT from query param (EventSource can't send Authorization header)
+    token_str = request.GET.get('token', '')
+    if not token_str:
+        return HttpResponseForbidden('Missing token')
+    try:
+        token = AccessToken(token_str)
+        user = User.objects.get(pk=token['user_id'])
+    except (TokenError, User.DoesNotExist, KeyError):
+        return HttpResponseForbidden('Invalid or expired token')
+
+    if not user.is_active or not user.is_admin():
+        return HttpResponseForbidden('Admin access required')
+
+    def event_stream():
+        import time
+        import redis as redis_lib
+
+        redis_url = getattr(settings, 'REDIS_URL', '')
+
+        # Build and send the initial snapshot (always, regardless of Redis)
+        def _snapshot_event():
+            initial_qs = CloudNotification.objects.order_by('-created_at')[:50]
+            initial_data = [
+                {
+                    'id': n.id,
+                    'source': n.source,
+                    'title': n.title,
+                    'message': n.message,
+                    'severity': n.severity,
+                    'request_id': n.request_id,
+                    'resource_type': n.resource_type,
+                    'resource_name': n.resource_name,
+                    'requested_by': n.requested_by,
+                    'action': n.action,
+                    'is_read': n.is_read,
+                    'created_at': n.created_at.isoformat(),
+                }
+                for n in initial_qs
+            ]
+            unread_count = CloudNotification.objects.filter(is_read=False).count()
+            return (
+                f"event: init\n"
+                f"data: {json.dumps({'notifications': initial_data, 'unread_count': unread_count})}\n\n"
+            )
+
+        yield _snapshot_event()
+
+        # Redis available: stream new notifications in real time via pub/sub
+        if redis_url:
+            r = redis_lib.from_url(redis_url)
+            pubsub = r.pubsub()
+            pubsub.subscribe('cloud_notifications')
+            try:
+                for message in pubsub.listen():
+                    if message['type'] == 'message':
+                        yield f"event: notification\ndata: {message['data'].decode('utf-8')}\n\n"
+            finally:
+                pubsub.unsubscribe('cloud_notifications')
+                pubsub.close()
+                r.close()
+        else:
+            # Redis not available (local dev): poll the DB every 10s and push
+            # any new notifications as they appear. Less efficient than pub/sub
+            # but requires no extra infrastructure during development.
+            last_id = (
+                CloudNotification.objects.order_by('-id').values_list('id', flat=True).first() or 0
+            )
+            while True:
+                time.sleep(10)
+                new_qs = CloudNotification.objects.filter(id__gt=last_id).order_by('id')
+                for n in new_qs:
+                    payload = json.dumps({
+                        'id': n.id,
+                        'source': n.source,
+                        'title': n.title,
+                        'message': n.message,
+                        'severity': n.severity,
+                        'request_id': n.request_id,
+                        'resource_type': n.resource_type,
+                        'resource_name': n.resource_name,
+                        'requested_by': n.requested_by,
+                        'action': n.action,
+                        'is_read': n.is_read,
+                        'created_at': n.created_at.isoformat(),
+                        'unread_count': CloudNotification.objects.filter(is_read=False).count(),
+                    })
+                    yield f"event: notification\ndata: {payload}\n\n"
+                    last_id = n.id
+                # Send a heartbeat comment to keep the connection alive
+                yield ": heartbeat\n\n"
+
+    response = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
+    response['Cache-Control'] = 'no-cache'
+    response['X-Accel-Buffering'] = 'no'   # Disable nginx buffering for SSE
+    return response

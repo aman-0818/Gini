@@ -52,7 +52,7 @@ class LLMProvider(models.Model):
 
     # Configuration
     max_tokens = models.IntegerField(default=4096)
-    temperature = models.FloatField(default=0.2)
+    temperature = models.FloatField(default=0.7)
     system_prompt = models.TextField(blank=True, default='',
                                      help_text='Default system prompt for this model')
     extra_config = models.JSONField(default=dict, blank=True,
@@ -266,6 +266,10 @@ class Message(models.Model):
 
     class Meta:
         ordering = ['created_at']
+        indexes = [
+            models.Index(fields=['conversation', '-created_at']),
+            models.Index(fields=['conversation', 'created_at']),
+        ]
 
     def __str__(self):
         return f"{self.role}: {self.content[:50]}..."
@@ -442,3 +446,111 @@ class AppConfig(models.Model):
             return obj.get_typed_value()
         except cls.DoesNotExist:
             return default
+
+
+class PresentationJob(models.Model):
+    """
+    Track AI presentation generation jobs.
+    Supports Standard (single model) and Pro (multi-model) quality tiers.
+    """
+    STATUS_CHOICES = [
+        ('pending', 'Pending'),
+        ('generating', 'Generating'),
+        ('completed', 'Completed'),
+        ('failed', 'Failed'),
+    ]
+    QUALITY_CHOICES = [
+        ('pro', 'Pro'),
+        ('gini_pro', 'Gini Pro'),
+    ]
+
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
+                             related_name='presentation_jobs')
+    prompt = models.TextField(help_text='User prompt / topic for the presentation')
+    document_context = models.TextField(blank=True, default='',
+                                        help_text='Extracted text from uploaded document')
+    slide_count = models.PositiveIntegerField(default=10)
+    theme = models.CharField(max_length=50, blank=True, default='')
+    quality_tier = models.CharField(max_length=20, choices=QUALITY_CHOICES, default='pro')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending', db_index=True)
+    progress_stage = models.CharField(max_length=100, blank=True, default='',
+                                      help_text='Current pipeline stage for progress tracking')
+    progress_detail = models.TextField(blank=True, default='')
+
+    # Results
+    title = models.CharField(max_length=255, blank=True, default='')
+    pptx_file = models.FileField(upload_to='presentations/', null=True, blank=True)
+    pptx_theme = models.CharField(max_length=50, blank=True, default='')
+    style_suggestions = models.JSONField(default=list, blank=True)
+    models_used = models.JSONField(default=list, blank=True,
+                                    help_text='List of AI models used in generation')
+    stages_log = models.JSONField(default=list, blank=True,
+                                   help_text='Pipeline stage completion log')
+    raw_content = models.TextField(blank=True, default='',
+                                    help_text='Raw LLM response for debugging')
+    actual_slide_count = models.PositiveIntegerField(null=True, blank=True)
+
+    # Gamma-specific
+    gamma_url = models.URLField(max_length=500, blank=True, default='')
+    export_url = models.URLField(max_length=500, blank=True, default='',
+                                  help_text='Gamma export download URL (PPTX/PDF/PNG)')
+
+    # Error
+    error_message = models.TextField(blank=True, default='')
+
+    # Timestamps
+    created_at = models.DateTimeField(auto_now_add=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['user', '-created_at']),
+            models.Index(fields=['status', '-created_at']),
+        ]
+
+    def __str__(self):
+        return f"{self.prompt[:50]} ({self.quality_tier}/{self.status})"
+
+
+
+class CloudNotification(models.Model):
+    """
+    Notifications pushed from the Cloud-automation platform.
+    When an operator creates an approval request, Cloud-automation POSTs here.
+    Admins see these as a notification bell on the Gini UI.
+    """
+    SEVERITY_CHOICES = [
+        ('info',    'Info'),
+        ('warning', 'Warning'),
+        ('error',   'Error'),
+    ]
+
+    # Identity
+    source      = models.CharField(max_length=100, default='cloud-automation',
+                                   help_text='Which system sent this notification')
+    title       = models.CharField(max_length=255)
+    message     = models.TextField()
+    severity    = models.CharField(max_length=20, choices=SEVERITY_CHOICES, default='info')
+
+    # Payload (cloud request details)
+    request_id      = models.IntegerField(null=True, blank=True)
+    resource_type   = models.CharField(max_length=100, blank=True, default='')
+    resource_name   = models.CharField(max_length=200, blank=True, default='')
+    requested_by    = models.CharField(max_length=150, blank=True, default='')
+    action          = models.CharField(max_length=100, blank=True, default='')
+    extra_data      = models.JSONField(default=dict, blank=True)
+
+    # State
+    is_read     = models.BooleanField(default=False, db_index=True)
+    created_at  = models.DateTimeField(auto_now_add=True, db_index=True)
+    read_at     = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['is_read', '-created_at']),
+        ]
+
+    def __str__(self):
+        return f"[{self.severity}] {self.title} ({self.source})"

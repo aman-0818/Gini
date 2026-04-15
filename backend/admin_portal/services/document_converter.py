@@ -790,6 +790,139 @@ def convert_image_to_pdf(input_path: str, output_dir: str, quality: str = 'high'
 # Spreadsheet Conversions
 # ---------------------------------------------------------------------------
 
+def _fmt_cell(v) -> str:
+    """Format a single cell value cleanly."""
+    import datetime
+    if v is None:
+        return ''
+    if isinstance(v, datetime.datetime):
+        return v.strftime('%Y-%m-%d')
+    if isinstance(v, datetime.date):
+        return v.strftime('%Y-%m-%d')
+    if isinstance(v, float):
+        if v != v:   # NaN
+            return ''
+        return str(int(v)) if v == int(v) else str(round(v, 6))
+    if isinstance(v, bool):
+        return 'Yes' if v else 'No'
+    return str(v).strip()
+
+
+def _read_excel_smart(input_path: str) -> List[Tuple[str, List[List]]]:
+    """
+    Read Excel cleanly: merged-cell top-left keeps value, secondary cells → ''.
+    No NaN, no 'Unnamed', no repetition of merged values.
+    """
+    ext = Path(input_path).suffix.lower()
+
+    if ext == '.xls':
+        try:
+            import pandas as pd
+            df = pd.read_excel(input_path, engine='xlrd', header=None)
+            rows = [[_fmt_cell(v) for v in r] for r in df.values.tolist()]
+            rows = [r for r in rows if any(c for c in r)]
+            return [('Sheet1', rows)]
+        except Exception:
+            return []
+
+    import openpyxl
+    wb = openpyxl.load_workbook(input_path, data_only=True)
+    result = []
+
+    for ws in wb.worksheets:
+        # Identify secondary merged cells (non top-left within any merge range)
+        secondary: set = set()
+        for mr in ws.merged_cells.ranges:
+            for r in range(mr.min_row, mr.max_row + 1):
+                for c in range(mr.min_col, mr.max_col + 1):
+                    if not (r == mr.min_row and c == mr.min_col):
+                        secondary.add((r, c))
+
+        rows = []
+        for ri, row in enumerate(ws.iter_rows(values_only=False), start=1):
+            cells = []
+            for ci, cell in enumerate(row, start=1):
+                cells.append('' if (ri, ci) in secondary else _fmt_cell(cell.value))
+            rows.append(cells)
+
+        rows = [r for r in rows if any(c for c in r)]
+        if not rows:
+            continue
+
+        max_cols = max(len(r) for r in rows)
+        rows = [r + [''] * (max_cols - len(r)) for r in rows]
+        live_cols = [ci for ci in range(max_cols) if any(rows[ri][ci] for ri in range(len(rows)))]
+        rows = [[row[ci] for ci in live_cols] for row in rows]
+        result.append((ws.title, rows))
+
+    return result
+
+
+def _read_excel_for_pdf(input_path: str):
+    """
+    Read Excel for PDF, returning (sheet_name, rows, spans) per sheet.
+    spans = list of (r1, c1, r2, c2) in filtered-grid 0-based coordinates
+    for ReportLab SPAN commands.
+    """
+    ext = Path(input_path).suffix.lower()
+    if ext == '.xls':
+        return [(name, rows, []) for name, rows in _read_excel_smart(input_path)]
+
+    import openpyxl
+    wb = openpyxl.load_workbook(input_path, data_only=True)
+    result = []
+
+    for ws in wb.worksheets:
+        merge_ranges = list(ws.merged_cells.ranges)
+        secondary: set = set()
+        for mr in merge_ranges:
+            for r in range(mr.min_row, mr.max_row + 1):
+                for c in range(mr.min_col, mr.max_col + 1):
+                    if not (r == mr.min_row and c == mr.min_col):
+                        secondary.add((r, c))
+
+        raw = []
+        for ri, row in enumerate(ws.iter_rows(values_only=False), start=1):
+            cells = []
+            for ci, cell in enumerate(row, start=1):
+                cells.append('' if (ri, ci) in secondary else _fmt_cell(cell.value))
+            raw.append(cells)
+
+        # Drop empty rows / cols, track the mapping
+        live_rows = [ri for ri, r in enumerate(raw) if any(c for c in r)]
+        if not live_rows:
+            continue
+        max_cols = max(len(raw[ri]) for ri in live_rows)
+        raw = [r + [''] * (max_cols - len(r)) for r in raw]
+        live_cols = [ci for ci in range(max_cols) if any(raw[ri][ci] for ri in live_rows)]
+
+        row_map = {orig: new for new, orig in enumerate(live_rows)}   # orig 0-based → grid 0-based
+        col_map = {orig: new for new, orig in enumerate(live_cols)}
+
+        rows = [[raw[ri][ci] for ci in live_cols] for ri in live_rows]
+
+        # Map each Excel merge range to grid SPAN coordinates
+        spans = []
+        for mr in merge_ranges:
+            r1e, c1e = mr.min_row - 1, mr.min_col - 1   # 0-based excel
+            r2e, c2e = mr.max_row - 1, mr.max_col - 1
+
+            if r1e not in row_map or c1e not in col_map:
+                continue
+
+            # Find furthest live row/col within merge range
+            r2g = max((row_map[r] for r in range(r1e, r2e + 1) if r in row_map), default=row_map[r1e])
+            c2g = max((col_map[c] for c in range(c1e, c2e + 1) if c in col_map), default=col_map[c1e])
+            r1g, c1g = row_map[r1e], col_map[c1e]
+
+            if r1g != r2g or c1g != c2g:
+                spans.append((r1g, c1g, r2g, c2g))
+
+        result.append((ws.title, rows, spans))
+
+    return result
+
+
 def convert_csv_to_xlsx(input_path: str, output_dir: str) -> Tuple[bool, Optional[str], str]:
     """Convert CSV to Excel."""
     try:
@@ -821,83 +954,142 @@ def convert_csv_to_xlsx(input_path: str, output_dir: str) -> Tuple[bool, Optiona
 
 
 def convert_xlsx_to_csv(input_path: str, output_dir: str) -> Tuple[bool, Optional[str], str]:
-    """Convert Excel to CSV."""
+    """Convert Excel to CSV with full merged-cell support."""
+    import csv
+
     try:
-        import pandas as pd
-    except ImportError:
-        return False, None, "pandas library not installed"
-    
-    try:
-        # Determine engine based on extension
-        ext = Path(input_path).suffix.lower()
-        engine = 'xlrd' if ext == '.xls' else 'openpyxl'
-        
-        df = pd.read_excel(input_path, engine=engine)
-        
+        sheets = _read_excel_smart(input_path)
+        if not sheets:
+            return False, None, "No readable data found in Excel file"
+
         input_basename = Path(input_path).stem
-        output_path = os.path.join(output_dir, f"{input_basename}.csv")
-        
-        df.to_csv(output_path, index=False, encoding='utf-8')
-        
-        return True, output_path, "Excel to CSV conversion successful"
-        
+
+        if len(sheets) == 1:
+            output_path = os.path.join(output_dir, f"{input_basename}.csv")
+            with open(output_path, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                writer.writerows(sheets[0][1])
+            return True, output_path, "Excel to CSV conversion successful"
+        else:
+            # Multiple sheets → write to one CSV separated by sheet name headers
+            output_path = os.path.join(output_dir, f"{input_basename}.csv")
+            with open(output_path, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                for sheet_name, rows in sheets:
+                    writer.writerow([f'=== {sheet_name} ==='])
+                    writer.writerows(rows)
+                    writer.writerow([])
+            return True, output_path, "Excel to CSV conversion successful"
+
     except Exception as e:
         logger.exception("Excel to CSV conversion error")
         return False, None, f"Excel to CSV conversion failed: {str(e)}"
 
 
 def convert_xlsx_to_pdf(input_path: str, output_dir: str) -> Tuple[bool, Optional[str], str]:
-    """Convert Excel to PDF."""
+    """Convert Excel to PDF — merged cells rendered with SPAN, auto-sized columns."""
     try:
-        import pandas as pd
         from reportlab.lib.pagesizes import A4, landscape
-        from reportlab.lib.styles import getSampleStyleSheet
         from reportlab.lib.units import inch
-        from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph
+        from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
         from reportlab.lib import colors
+        from reportlab.lib.enums import TA_CENTER, TA_LEFT
     except ImportError:
-        return False, None, "pandas or reportlab not installed"
-    
+        return False, None, "reportlab not installed"
+
     try:
-        ext = Path(input_path).suffix.lower()
-        engine = 'xlrd' if ext == '.xls' else 'openpyxl'
-        df = pd.read_excel(input_path, engine=engine)
-        
+        sheets = _read_excel_for_pdf(input_path)
+        if not sheets:
+            return False, None, "No readable data found in Excel file"
+
         input_basename = Path(input_path).stem
         output_path = os.path.join(output_dir, f"{input_basename}.pdf")
-        
+        styles = getSampleStyleSheet()
+
+        # Page usable width in landscape A4
+        PAGE_W = landscape(A4)[0] - inch          # ~10.7 inch usable
+
+        header_style = ParagraphStyle('SheetHeader', parent=styles['Heading2'],
+                                      fontSize=12, spaceAfter=4)
+        story = []
+
+        for sheet_name, rows, spans in sheets:
+            if not rows:
+                continue
+
+            story.append(Paragraph(sheet_name, header_style))
+            story.append(Spacer(1, 0.08 * inch))
+
+            num_cols = max(len(r) for r in rows) if rows else 1
+
+            # Compute per-column max char width, then proportional inch widths
+            col_max = [0] * num_cols
+            for row in rows:
+                for ci, cell in enumerate(row):
+                    col_max[ci] = max(col_max[ci], len(str(cell)))
+            total_chars = sum(col_max) or 1
+            raw_widths = [PAGE_W * (w / total_chars) for w in col_max]
+            # Clamp: min 0.3 inch, max 3 inch
+            col_widths = [max(0.3 * inch, min(3.0 * inch, w)) for w in raw_widths]
+            # Scale so total fits page
+            total_w = sum(col_widths)
+            if total_w > PAGE_W:
+                scale = PAGE_W / total_w
+                col_widths = [w * scale for w in col_widths]
+
+            # Ensure all rows have same column count (pad with '')
+            display = [row + [''] * (num_cols - len(row)) for row in rows]
+            # Truncate very long cells
+            display = [[v[:60] if len(v) > 60 else v for v in row] for row in display]
+
+            # Alternate row colors
+            n_rows = len(display)
+            row_bgs = []
+            for ri in range(1, n_rows):
+                bg = colors.HexColor('#F8FAFC') if ri % 2 == 0 else colors.white
+                row_bgs.extend([('BACKGROUND', (0, ri), (-1, ri), bg)])
+
+            # Build base style
+            ts = TableStyle([
+                # Header row
+                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1E40AF')),
+                ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                ('FONTSIZE', (0, 0), (-1, 0), 8),
+                ('TOPPADDING', (0, 0), (-1, 0), 5),
+                ('BOTTOMPADDING', (0, 0), (-1, 0), 5),
+                # Data
+                ('FONTSIZE', (0, 1), (-1, -1), 7),
+                ('TOPPADDING', (0, 1), (-1, -1), 3),
+                ('BOTTOMPADDING', (0, 1), (-1, -1), 3),
+                # Grid
+                ('GRID', (0, 0), (-1, -1), 0.4, colors.HexColor('#CBD5E1')),
+                ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('WORDWRAP', (0, 0), (-1, -1), True),
+            ] + row_bgs)
+
+            # Add SPAN commands for merged cells
+            for r1, c1, r2, c2 in spans:
+                if r1 < n_rows and c1 < num_cols:
+                    ts.add('SPAN', (c1, r1), (min(c2, num_cols - 1), min(r2, n_rows - 1)))
+                    ts.add('ALIGN', (c1, r1), (min(c2, num_cols - 1), min(r2, n_rows - 1)), 'CENTER')
+
+            table = Table(display, colWidths=col_widths, repeatRows=1)
+            table.setStyle(ts)
+            story.append(table)
+            story.append(Spacer(1, 0.25 * inch))
+
         pdf_doc = SimpleDocTemplate(
             output_path,
             pagesize=landscape(A4),
-            rightMargin=0.5*inch,
-            leftMargin=0.5*inch,
-            topMargin=0.5*inch,
-            bottomMargin=0.5*inch,
+            rightMargin=0.5 * inch, leftMargin=0.5 * inch,
+            topMargin=0.5 * inch, bottomMargin=0.5 * inch,
         )
-        
-        # Convert DataFrame to table data
-        data = [df.columns.tolist()] + df.values.tolist()
-        
-        # Truncate long cell values
-        data = [[str(cell)[:50] if len(str(cell)) > 50 else str(cell) for cell in row] for row in data]
-        
-        table = Table(data)
-        table.setStyle(TableStyle([
-            ('BACKGROUND', (0, 0), (-1, 0), colors.grey),
-            ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
-            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-            ('FONTSIZE', (0, 0), (-1, 0), 10),
-            ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
-            ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
-            ('GRID', (0, 0), (-1, -1), 1, colors.black),
-            ('FONTSIZE', (0, 1), (-1, -1), 8),
-        ]))
-        
-        pdf_doc.build([table])
-        
+        pdf_doc.build(story)
         return True, output_path, "Excel to PDF conversion successful"
-        
+
     except Exception as e:
         logger.exception("Excel to PDF conversion error")
         return False, None, f"Excel to PDF conversion failed: {str(e)}"

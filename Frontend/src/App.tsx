@@ -9,6 +9,7 @@ import AuthCallback from "./pages/AuthCallback";
 import NotFound from "./pages/NotFound";
 import Admin from "./pages/Admin";
 import DocumentConverter from "./pages/DocumentConverter";
+import PresentationCreator from "./pages/PresentationCreator";
 
 const queryClient = new QueryClient();
 
@@ -24,6 +25,7 @@ const App = () => (
             <Route path="/auth/callback" element={<AuthCallback />} />
             <Route path="/admin" element={<Admin />} />
             <Route path="/converter" element={<DocumentConverter />} />
+            <Route path="/presentations" element={<PresentationCreator />} />
             {/* ADD ALL CUSTOM ROUTES ABOVE THE CATCH-ALL "*" ROUTE */}
             <Route path="*" element={<NotFound />} />
           </Routes>

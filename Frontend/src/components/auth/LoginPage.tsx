@@ -1,17 +1,21 @@
 import { useAuthStore } from '@/hooks/useAuthStore';
 import { useState, useEffect, useRef } from 'react';
-import { AlertCircle, User, Lock, LogIn, Globe, Bot, Zap, FileText, Code, ShieldCheck } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { AlertCircle, User, Lock, LogIn, Globe, Bot, Zap, FileText, Code, ShieldCheck, Book, Presentation } from 'lucide-react';
 import './LoginPage.css';
 
 const FEATURES = [
-  { icon: Bot,        color: '#818cf8', bg: 'rgba(129,140,248,.12)', title: 'Multi-LLM Access',       text: 'GPT-4, Claude, Gemini & more from one platform.' },
+  { icon: Bot,        color: '#818cf8', bg: 'rgba(129,140,248,.12)', title: 'Multi-LLM Access',       text: 'Anthropic, OpenAI, Gamma & more from one platform.' },
   { icon: Zap,        color: '#fbbf24', bg: 'rgba(251,191,36,.12)',  title: 'Real-time Streaming',    text: 'Lightning-fast AI with live streaming output.' },
   { icon: FileText,   color: '#f87171', bg: 'rgba(248,113,113,.12)', title: 'Document Intelligence',  text: 'Upload PDFs, DOCX, XLSX and chat with files.' },
   { icon: Code,       color: '#38bdf8', bg: 'rgba(56,189,248,.12)',  title: 'Code & Creativity',      text: 'Generate code, summarise content, brainstorm.' },
   { icon: ShieldCheck,color: '#34d399', bg: 'rgba(52,211,153,.12)',  title: 'Enterprise Security',    text: 'Azure AD integration with full audit logging.' },
+  { icon: Book,       color: '#d37334', bg: 'rgba(52,211,153,.12)',  title: 'Document Converter',    text: 'Convert documents to different formats with AI assistance.' },
+  { icon: Presentation,color: '#d3349e', bg: 'rgba(52,211,153,.12)',  title: 'Presentation Creator',    text: 'Create stunning presentations with AI assistance.' },
 ];
 
 export function LoginPage() {
+  const navigate = useNavigate();
   const { startAzureLogin, login } = useAuthStore();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -38,7 +42,12 @@ export function LoginPage() {
     setIsLoginLoading(true);
     try {
       const result = await login(username, password);
-      if (!result.success && mountedRef.current) {
+      if (result.success) {
+        // Login succeeded - redirect to dashboard
+        if (mountedRef.current) {
+          navigate('/');
+        }
+      } else if (!result.success && mountedRef.current) {
         if (result.error?.toLowerCase().includes('azure ad') || result.error?.toLowerCase().includes('sso')) {
           setError(''); setIsSsoLoading(true); setIsLoginLoading(false);
           try { await startAzureLogin(); return; }
@@ -92,7 +101,7 @@ export function LoginPage() {
 
           <p className="lp-brand-footer">
             <span className="lp-footer-dot" />
-            Internal Use Only &nbsp;·&nbsp; Aionos Technologies
+            Internal Use Only &nbsp;·&nbsp; Aionos India
           </p>
         </div>
       </div>

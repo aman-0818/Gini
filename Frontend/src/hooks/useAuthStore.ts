@@ -8,8 +8,12 @@ interface User {
   username: string;
   email: string;
   role: 'admin' | 'user';
+  cloud_role?: 'none' | 'cloud_admin' | 'cloud_operator' | 'cloud_viewer';
+  roles?: string[]; // Backend cloud roles (e.g., 'cloud_admin')
   is_superuser?: boolean;
   has_document_converter?: boolean;
+  has_presentation_creator?: boolean;
+  presentation_quality_tiers?: string[];
 }
 
 const parseApiError = (error: any) => {
@@ -45,7 +49,9 @@ interface AuthState {
   setRole: (role: 'admin' | 'user') => void;
   initializeAuth: () => void;
   getRole: () => 'admin' | 'user' | null;
+  hasCloudAdminRole: () => boolean;
   refreshSession: () => Promise<void>;
+  refreshUser: () => Promise<void>;
 }
 
 export const useAuthStore = create<AuthState>()(
@@ -69,8 +75,12 @@ export const useAuthStore = create<AuthState>()(
             username: response.user.username,
             email: response.user.email,
             role: response.user.role,
+            cloud_role: response.user.cloud_role || 'none',
+            roles: response.user.roles || [],
             is_superuser: response.user.is_superuser,
             has_document_converter: response.user.has_document_converter,
+            has_presentation_creator: response.user.has_presentation_creator,
+            presentation_quality_tiers: response.user.presentation_quality_tiers || [],
           };
           set({
             isAuthenticated: true,
@@ -89,22 +99,25 @@ export const useAuthStore = create<AuthState>()(
       },
 
       startAzureLogin: async () => {
+        // State — random hex
         const stateBytes = new Uint8Array(16);
         crypto.getRandomValues(stateBytes);
         const state = Array.from(stateBytes, (b) => b.toString(16).padStart(2, '0')).join('');
 
+        // PKCE — RFC 7636: code_verifier must be base64url(random 32 bytes)
         const codeVerifierBytes = new Uint8Array(32);
         crypto.getRandomValues(codeVerifierBytes);
-        const codeVerifier = Array.from(codeVerifierBytes, (b) => b.toString(16).padStart(2, '0')).join('');
+        const codeVerifier = btoa(String.fromCharCode(...codeVerifierBytes))
+          .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
+        // code_challenge = base64url(SHA-256(ASCII(code_verifier)))
         const encoder = new TextEncoder();
         const digest = await crypto.subtle.digest('SHA-256', encoder.encode(codeVerifier));
-        const challengeBytes = Array.from(new Uint8Array(digest));
-        const base64 = btoa(String.fromCharCode(...challengeBytes));
-        const codeChallenge = base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        const codeChallenge = btoa(String.fromCharCode(...new Uint8Array(digest)))
+          .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
         localStorage.setItem('azure_auth_state', state);
-        localStorage.setItem('azure_auth_code_verifier', codeVerifier);
+        localStorage.setItem(`azure_pkce_${state}`, codeVerifier);
         const response = await apiService.getAzureAuthorizeUrl(state, codeChallenge);
         window.location.href = response.authorize_url;
       },
@@ -112,8 +125,9 @@ export const useAuthStore = create<AuthState>()(
       exchangeAzureCode: async (code: string, state?: string | null) => {
         try {
           const storedState = localStorage.getItem('azure_auth_state');
+          const resolvedState = state || storedState;
           if (state && storedState && state !== storedState) throw new Error('Invalid login state');
-          const codeVerifier = localStorage.getItem('azure_auth_code_verifier') || undefined;
+          const codeVerifier = (resolvedState ? localStorage.getItem(`azure_pkce_${resolvedState}`) : null) || undefined;
           const response = await apiService.exchangeAzureCode(code, codeVerifier);
 
           const user: User = {
@@ -121,8 +135,12 @@ export const useAuthStore = create<AuthState>()(
             username: response.user.username,
             email: response.user.email,
             role: response.user.role,
+            cloud_role: response.user.cloud_role || 'none',
+            roles: response.user.roles || [],
             is_superuser: response.user.is_superuser,
             has_document_converter: response.user.has_document_converter,
+            has_presentation_creator: response.user.has_presentation_creator,
+            presentation_quality_tiers: response.user.presentation_quality_tiers || [],
           };
 
           set({
@@ -136,8 +154,8 @@ export const useAuthStore = create<AuthState>()(
           });
           apiService.setToken(response.access);
           if (response.refresh) apiService.setRefreshToken(response.refresh);
+          if (resolvedState) localStorage.removeItem(`azure_pkce_${resolvedState}`);
           localStorage.removeItem('azure_auth_state');
-          localStorage.removeItem('azure_auth_code_verifier');
           return { success: true };
         } catch (error: any) {
           console.error('Azure login failed:', error);
@@ -171,15 +189,24 @@ export const useAuthStore = create<AuthState>()(
 
       initializeAuth: () => {
         const { token, refreshToken } = get();
+        // Register logout callback so api.ts can force-logout on expired refresh token
+        apiService.setLogoutCallback(() => get().logout());
         if (token) {
           apiService.setToken(token);
           if (refreshToken) apiService.setRefreshToken(refreshToken);
           set({ isAuthenticated: true });
           get().refreshSession();
+          // Refresh user profile so cloud_role is always current (admin may have changed it)
+          get().refreshUser();
         }
       },
 
       getRole: () => get().user?.role || null,
+
+      hasCloudAdminRole: () => {
+        const roles = get().user?.roles || [];
+        return roles.includes('cloud_admin');
+      },
 
       refreshSession: async () => {
         try {
@@ -187,6 +214,27 @@ export const useAuthStore = create<AuthState>()(
           set({ session });
         } catch (error) {
           console.error('Failed to refresh session status:', error);
+        }
+      },
+
+      refreshUser: async () => {
+        try {
+          const data = await apiService.getCurrentUser();
+          const currentUser = get().user;
+          if (currentUser) {
+            set({
+              user: {
+                ...currentUser,
+                cloud_role: data.cloud_role || 'none',
+                roles: data.roles || [],
+                has_document_converter: data.has_document_converter,
+                has_presentation_creator: data.has_presentation_creator,
+                presentation_quality_tiers: data.presentation_quality_tiers || [],
+              },
+            });
+          }
+        } catch (error) {
+          console.error('Failed to refresh user profile:', error);
         }
       },
     }),

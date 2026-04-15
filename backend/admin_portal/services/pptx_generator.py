@@ -320,8 +320,11 @@ def _transparent_shape(slide, shape_type, left, top, w, h, color, alpha_pct=20, 
     s = slide.shapes.add_shape(shape_type, left, top, w, h)
     s.fill.solid()
     s.fill.fore_color.rgb = color
-    sld_fill = s.fill._fill
-    a_solid = sld_fill.find(qn("a:solidFill"))
+    # Access underlying XML directly (s.fill._fill may be a wrapper, not an XML node)
+    spPr = s._element.find(qn("p:spPr"))
+    if spPr is None:
+        spPr = s._element.spPr          # fallback property accessor
+    a_solid = spPr.find(qn("a:solidFill"))
     if a_solid is not None:
         clr = a_solid[0]
         alpha_el = clr.makeelement(qn("a:alpha"), {})

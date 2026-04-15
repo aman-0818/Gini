@@ -200,6 +200,22 @@ export function ChatWindow({ chatId, onConversationsUpdated }: ChatWindowProps) 
 
       const firstTokenRef = { received: false };
 
+      // Timeout: agar 60 seconds mein pehla token na aaye → abort
+      streamTimeoutRef.current = window.setTimeout(() => {
+        if (!firstTokenRef.received) {
+          abortController.abort();
+          setStreamingStatus('idle');
+          setStreamingContent('');
+          addMessage({
+            id: `error-${Date.now()}`,
+            chat_id: currentChatId || 'new',
+            role: 'assistant',
+            content: 'Error: Request timed out. The server took too long to respond.',
+            created_at: new Date().toISOString(),
+          });
+        }
+      }, 60000);
+
       try {
         await apiService.streamChatMessage(
           content,
@@ -209,6 +225,11 @@ export function ChatWindow({ chatId, onConversationsUpdated }: ChatWindowProps) 
               if (stopRequestedRef.current || abortController.signal.aborted) return;
               if (!firstTokenRef.received) {
                 firstTokenRef.received = true;
+                // First token received — clear the timeout
+                if (streamTimeoutRef.current) {
+                  clearTimeout(streamTimeoutRef.current);
+                  streamTimeoutRef.current = null;
+                }
                 setStreamingStatus('streaming');
               }
               appendStreamingContent(token);
@@ -271,9 +292,22 @@ export function ChatWindow({ chatId, onConversationsUpdated }: ChatWindowProps) 
     stopRequestedRef.current = true;
     if (abortControllerRef.current) abortControllerRef.current.abort();
     if (streamTimeoutRef.current) { clearTimeout(streamTimeoutRef.current); streamTimeoutRef.current = null; }
+
+    // Save whatever was streamed so far — don't discard partial response
+    const partial = useChatStore.getState().streamingContent;
+    if (partial && partial.trim()) {
+      addMessage({
+        id: `ai-${Date.now()}`,
+        chat_id: chatId ?? 'new',
+        role: 'assistant',
+        content: partial,
+        created_at: new Date().toISOString(),
+      });
+    }
+
     setStreamingStatus('idle');
     setStreamingContent('');
-  }, [setStreamingStatus, setStreamingContent]);
+  }, [chatId, addMessage, setStreamingStatus, setStreamingContent]);
 
   cleanupRef.current = () => {
     if (abortControllerRef.current) abortControllerRef.current.abort();

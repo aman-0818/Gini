@@ -2,6 +2,7 @@ from rest_framework import serializers
 from .models import (
     LLMProvider, UserLLMPermission, Conversation, Message,
     ConversationSummary, Document, LLMUsageLog, AppConfig, ConversionJob,
+    PresentationJob,
 )
 
 
@@ -22,6 +23,7 @@ class LLMProviderSerializer(serializers.ModelSerializer):
             'provider_type', 'model_name', 'api_endpoint', 'api_version',
             'api_key_env_var', 'has_api_key', 'api_key_source', 'api_key_preview',
             'max_tokens', 'temperature', 'system_prompt',
+            'input_cost_per_1m', 'output_cost_per_1m',
             'extra_config', 'supports_code', 'supports_document_upload',
             'supports_streaming', 'is_active', 'is_default', 'sort_order',
             'created_at', 'updated_at',
@@ -84,6 +86,7 @@ class LLMProviderCreateSerializer(serializers.ModelSerializer):
             'name', 'display_name', 'description', 'icon_name',
             'provider_type', 'model_name', 'api_endpoint', 'api_version',
             'api_key_env_var', 'max_tokens', 'temperature', 'system_prompt',
+            'input_cost_per_1m', 'output_cost_per_1m',
             'extra_config', 'supports_code', 'supports_document_upload',
             'supports_streaming', 'is_active', 'is_default', 'sort_order',
         ]
@@ -297,11 +300,11 @@ class ConversionJobSerializer(serializers.ModelSerializer):
         read_only_fields = fields
     
     def get_output_url(self, obj):
-        if obj.output_file:
+        if obj.output_file and obj.status == 'completed':
             request = self.context.get('request')
             if request:
-                return request.build_absolute_uri(obj.output_file.url)
-            return obj.output_file.url
+                return request.build_absolute_uri(f'/api/admin/converter/{obj.id}/download/')
+            return f'/api/admin/converter/{obj.id}/download/'
         return None
 
 
@@ -312,4 +315,62 @@ class ConversionRequestSerializer(serializers.Serializer):
     quality = serializers.ChoiceField(
         choices=['low', 'medium', 'high', 'maximum'],
         default='high'
+    )
+
+
+# ---------------------------------------------------------------------------
+#  Presentation Creator
+# ---------------------------------------------------------------------------
+
+class PresentationJobSerializer(serializers.ModelSerializer):
+    """Read serializer for presentation jobs."""
+    pptx_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PresentationJob
+        fields = [
+            'id', 'prompt', 'slide_count', 'theme', 'quality_tier',
+            'status', 'progress_stage', 'progress_detail',
+            'title', 'pptx_url', 'pptx_theme', 'style_suggestions',
+            'models_used', 'stages_log', 'actual_slide_count',
+            'gamma_url', 'export_url', 'error_message',
+            'created_at', 'completed_at',
+        ]
+        read_only_fields = fields
+
+    def get_pptx_url(self, obj):
+        if obj.pptx_file:
+            request = self.context.get('request')
+            if request:
+                return request.build_absolute_uri(obj.pptx_file.url)
+            return obj.pptx_file.url
+        return None
+
+
+class PresentationCreateSerializer(serializers.Serializer):
+    """Request serializer for creating a presentation."""
+    # max_length 15000 to accommodate LLM-generated outlines sent as the prompt for Gini Pro
+    prompt = serializers.CharField(max_length=15000)
+    slide_count = serializers.IntegerField(min_value=5, max_value=30, default=10)
+    theme = serializers.CharField(max_length=50, required=False, allow_blank=True, default='')
+    quality_tier = serializers.ChoiceField(
+        choices=['pro', 'gini_pro'],
+        default='pro',
+    )
+    document_ids = serializers.ListField(
+        child=serializers.IntegerField(),
+        required=False,
+        default=list,
+    )
+
+
+class PresentationOutlineSerializer(serializers.Serializer):
+    """Request serializer for generating a Gini Pro outline preview."""
+    prompt = serializers.CharField(max_length=5000)
+    slide_count = serializers.IntegerField(min_value=5, max_value=30, default=10)
+    theme = serializers.CharField(max_length=50, required=False, allow_blank=True, default='')
+    document_ids = serializers.ListField(
+        child=serializers.IntegerField(),
+        required=False,
+        default=list,
     )

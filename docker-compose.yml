@@ -1,0 +1,195 @@
+version: '3.8'
+
+services:
+  # ─────────────────────────────────────────────────────────────
+  # PostgreSQL — primary database
+  # ─────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: gini_dev_db
+      POSTGRES_USER: gini_user
+      POSTGRES_PASSWORD: Welcome1234
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gini_user"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────────────────────────────────────────
+  # Redis — distributed cache + Celery broker + SSE pub/sub
+  # FIX: replaces in-memory Django cache (not shared across
+  #      instances) and enables Celery background task queue.
+  # ─────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────────────────────────────────────────
+  # Django Backend — ASGI via uvicorn for async view support
+  # FIX: uvicorn replaces runserver so async views (SSE endpoint)
+  #      work correctly without blocking threads.
+  # ─────────────────────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      DEBUG: "False"
+      DATABASE_URL: postgresql://gini_user:Welcome1234@postgres:5432/gini_dev_db
+      DB_ENGINE: django.db.backends.postgresql
+      DB_NAME: gini_dev_db
+      DB_USER: gini_user
+      DB_PASSWORD: Welcome1234
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_CONN_MAX_AGE: "60"
+      ALLOWED_HOSTS: localhost,127.0.0.1,backend
+      CORS_ALLOWED_ORIGINS: http://localhost:3000,http://localhost:5173,http://backend:8000
+      REDIS_URL: redis://redis:6379/1
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      # Role sync — Gini calls Cloud Automation when a user's cloud_role changes
+      CLOUD_SERVICE_URL: http://cloud-automation:9000
+      CLOUD_AUTOMATION_INTERNAL_TOKEN: "change-this-shared-secret-in-production"
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: >
+      sh -c "python manage.py migrate &&
+             uvicorn multimodel.asgi:application --host 0.0.0.0 --port 8000 --workers 4"
+    volumes:
+      - ./backend:/app
+      - backend_media:/app/media
+
+  # ─────────────────────────────────────────────────────────────
+  # Celery Worker — background task processor
+  # FIX: replaces in-process ThreadPoolExecutor (_presentation_executor).
+  #      ThreadPoolExecutor was not shared across instances and limited
+  #      to 5 concurrent jobs per process. Celery workers are:
+  #      - Separate processes (no blocking main Django threads)
+  #      - Horizontally scalable (add more worker containers)
+  #      - Shared across all backend instances via Redis broker
+  # ─────────────────────────────────────────────────────────────
+  celery-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      DEBUG: "False"
+      DB_ENGINE: django.db.backends.postgresql
+      DB_NAME: gini_dev_db
+      DB_USER: gini_user
+      DB_PASSWORD: Welcome1234
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_CONN_MAX_AGE: "60"
+      REDIS_URL: redis://redis:6379/1
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # -c 4 = 4 concurrent workers per container
+    # -Q presentations,default = listens on both queues
+    command: celery -A multimodel worker -l info -c 4 -Q presentations,default
+    volumes:
+      - ./backend:/app
+      - backend_media:/app/media
+
+  # ─────────────────────────────────────────────────────────────
+  # PostgreSQL database for Cloud Automation (separate from Gini DB)
+  # FIX (SQLite): SQLite is single-file, single-writer, stored inside the
+  # container — lost on restart, can't be shared across instances.
+  # Dedicated PostgreSQL database solves all three problems.
+  # ─────────────────────────────────────────────────────────────
+  cloud-postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: cloud_automation_db
+      POSTGRES_USER: gini_user
+      POSTGRES_PASSWORD: Welcome1234
+    volumes:
+      - cloud_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gini_user -d cloud_automation_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────────────────────────────────────────
+  # Cloud Automation SSO Service
+  # FIX (two implementations): Dockerfile now copies only sso_service.py
+  # (the single canonical production file). sso_service_enhanced.py is
+  # the deprecated predecessor and is no longer used.
+  # ─────────────────────────────────────────────────────────────
+  cloud-automation:
+    build:
+      context: ./Cloud-automation
+      dockerfile: Dockerfile
+    environment:
+      GINI_BASE_URL: http://backend:8000
+      FLASK_ENV: production
+      # PostgreSQL connection for user records, sessions, rate limits, audit logs
+      CLOUD_DB_HOST: cloud-postgres
+      CLOUD_DB_PORT: "5432"
+      CLOUD_DB_NAME: cloud_automation_db
+      CLOUD_DB_USER: gini_user
+      CLOUD_DB_PASSWORD: Welcome1234
+      # Shared secret for Gini → Cloud Automation internal role sync calls
+      CLOUD_AUTOMATION_INTERNAL_TOKEN: "change-this-shared-secret-in-production"
+      # Directory for JWKS fallback file (persisted across container restarts via volume)
+      JWKS_FALLBACK_PATH: /app/data/jwks_fallback.json
+    ports:
+      - "9000:9000"
+    depends_on:
+      cloud-postgres:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    volumes:
+      - cloud_jwks_data:/app/data
+
+  # ─────────────────────────────────────────────────────────────
+  # Frontend — React dev server
+  # ─────────────────────────────────────────────────────────────
+  frontend:
+    image: node:18-alpine
+    working_dir: /app
+    environment:
+      VITE_API_URL: http://localhost:8000
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./Frontend:/app
+    command: sh -c "npm install && npm run dev"
+
+volumes:
+  postgres_data:
+  redis_data:
+  backend_media:
+  cloud_postgres_data:
+  cloud_jwks_data:
+
+networks:
+  default:
+    name: gini-network
