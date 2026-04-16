@@ -8,6 +8,22 @@ export default defineConfig(({ mode }) => ({
   server: {
     host: "::",
     port: 5173,
+    proxy: {
+      '/cloud-api': {
+        target: 'http://localhost:9000',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/cloud-api/, ''),
+      },
+      '/cloud-portal': {
+        target: 'http://localhost:5174',
+        changeOrigin: true,
+      },
+      '/cloud-backend': {
+        target: 'http://localhost:8001',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/cloud-backend\/api/, ''),
+      },
+    },
   },
   preview: {
     host: "0.0.0.0",

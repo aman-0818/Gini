@@ -118,10 +118,6 @@ export function ChatSidebar({ chats, onNewChat, onDeleteChat, onRenameChat, user
     setConfirmDeleteId(null);
   };
 
-  // Compute effective cloud role:
-  // - Explicit assignment takes priority
-  // - Gini admins get cloud_admin by default if no explicit role
-  // - Regular users with no explicit role get no cloud access
   const effectiveCloudRole: string | null = (() => {
     if (cloudRole && cloudRole !== 'none') return cloudRole;
     if (userGiniRole === 'admin') return 'cloud_admin';
@@ -141,13 +137,8 @@ export function ChatSidebar({ chats, onNewChat, onDeleteChat, onRenameChat, user
   };
 
   const openCloudAutomation = async () => {
-    if (!token) {
-      alert('Not authenticated');
-      return;
-    }
+    if (!token) { alert('Not authenticated'); return; }
 
-    // Open the window SYNCHRONOUSLY during the click event (user gesture context).
-    // If we open it after await, popup blockers will block it.
     const cloudWindow = window.open('', '_blank');
     if (!cloudWindow) {
       alert('Popup blocked — please allow popups for this site and try again.');
@@ -160,15 +151,12 @@ export function ChatSidebar({ chats, onNewChat, onDeleteChat, onRenameChat, user
     );
 
     try {
-      // Step 1: Get Gini RS256 SSO token (apiService handles expired-token refresh automatically)
       const { token: rs256Token } = await apiService.request<{ token: string }>(
-        '/accounts/cloud-sso-token/',
-        { method: 'POST' },
+        '/accounts/cloud-sso-token/', { method: 'POST' },
       );
       if (!rs256Token) throw new Error('No token received from server');
 
-      // Step 2: Exchange RS256 → HS256 via Flask SSO bridge (JSON, no redirect)
-      const ssoResp = await fetch('http://localhost:9000/sso/exchange', {
+      const ssoResp = await fetch('/cloud-api/sso/exchange', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: rs256Token }),
@@ -182,8 +170,7 @@ export function ChatSidebar({ chats, onNewChat, onDeleteChat, onRenameChat, user
       const { access_token: hs256Token } = await ssoResp.json() as { access_token: string };
       if (!hs256Token) throw new Error('No access token from SSO bridge');
 
-      // Step 3: Navigate the pre-opened window to Cloud portal with token in URL
-      cloudWindow.location.href = `http://localhost:5174/?sso_token=${encodeURIComponent(hs256Token)}`;
+      cloudWindow.location.href = `/cloud-portal/?sso_token=${encodeURIComponent(hs256Token)}`;
 
     } catch (err) {
       console.error('Cloud automation SSO failed:', err);
