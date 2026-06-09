@@ -1127,8 +1127,26 @@ def generate_pptx(slides_json: list[dict], title: str = "Presentation",
 
 
 def get_available_themes() -> list[dict]:
-    """Return list of available themes for frontend."""
-    return [{"id": k, "name": v["name"]} for k, v in THEMES.items()]
+    """Return list of available themes with preview colors for frontend."""
+    result = []
+    for k, v in THEMES.items():
+        # Convert RGBColor objects to CSS hex strings for the frontend
+        def _hex(color) -> str:
+            try:
+                return f"#{str(color)}"
+            except Exception:
+                return "#888888"
+
+        result.append({
+            "id": k,
+            "name": v["name"],
+            "preview_colors": [
+                _hex(v.get("accent", "")),
+                _hex(v.get("accent2", "")),
+                _hex(v.get("bg", "")),
+            ],
+        })
+    return result
 
 
 # ============================================================================

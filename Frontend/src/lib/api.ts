@@ -117,9 +117,13 @@ class ApiService {
           throw new Error(data[firstKey][0]);
         }
       } catch (e) {
+        // Re-throw meaningful API errors (not the SyntaxError from trying to parse HTML)
+        if (e instanceof SyntaxError) {
+          throw new Error(`Server error (${response.status}). The backend may be misconfigured or a service (e.g. Redis/Celery) is unavailable.`);
+        }
         if (e instanceof Error && e.message !== text) throw e;
       }
-      throw new Error(`API Error: ${response.status} - ${text}`);
+      throw new Error(`API Error: ${response.status} - ${text.slice(0, 200)}`);
     }
 
     if (response.status === 204) return {} as T;
@@ -810,8 +814,43 @@ class ApiService {
     return this.request<{ presentations: PresentationJob[] }>('/admin/presentations/history/');
   }
 
-  async downloadPresentation(jobId: number) {
-    return this.request<{ download_url: string; title: string }>(`/admin/presentations/${jobId}/download/`);
+  /**
+   * Download a presentation.
+   * - Pro tier: backend streams binary → returns { blob, filename }
+   * - Gini Pro tier: backend returns JSON → returns { download_url, title }
+   */
+  async downloadPresentation(
+    jobId: number,
+  ): Promise<{ blob: Blob; filename: string } | { download_url: string; title: string }> {
+    const url = `${API_BASE_URL}/admin/presentations/${jobId}/download/`;
+    const response = await fetch(url, {
+      headers: {
+        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+      },
+    });
+
+    if (!response.ok) {
+      const text = await response.text();
+      let msg = `Download failed (${response.status})`;
+      try {
+        const data = JSON.parse(text);
+        if (data?.error) msg = data.error;
+      } catch { /* HTML error page — use generic message */ }
+      throw new Error(msg);
+    }
+
+    const ct = response.headers.get('content-type') || '';
+    if (ct.includes('application/json')) {
+      // Gini Pro — JSON with download_url
+      return response.json() as Promise<{ download_url: string; title: string }>;
+    }
+
+    // Pro — binary PPTX stream
+    const disposition = response.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/);
+    const filename = match?.[1]?.replace(/['"]/g, '') || 'presentation.pptx';
+    const blob = await response.blob();
+    return { blob, filename };
   }
 
   async deletePresentation(jobId: number) {

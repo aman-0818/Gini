@@ -340,10 +340,13 @@ class PresentationJobSerializer(serializers.ModelSerializer):
 
     def get_pptx_url(self, obj):
         if obj.pptx_file:
-            request = self.context.get('request')
-            if request:
-                return request.build_absolute_uri(obj.pptx_file.url)
-            return obj.pptx_file.url
+            try:
+                request = self.context.get('request')
+                if request:
+                    return request.build_absolute_uri(obj.pptx_file.url)
+                return obj.pptx_file.url
+            except Exception:
+                return None
         return None
 
 

@@ -37,7 +37,7 @@ from typing import Optional
 from ..llm_engine import call_llm, get_system_prompt
 from ..llm_queue import llm_request_queue
 from .pptx_generator import generate_pptx, parse_llm_slides, extract_presentation_metadata
-from .gamma_service import generate_presentation as gamma_generate
+from .gamma_service import generate_presentation as gamma_generate, is_gamma_available
 
 logger = logging.getLogger(__name__)
 
@@ -601,7 +601,6 @@ def generate_outline_for_gamma(
 
     # Parse JSON response (provider may wrap in markdown fences)
     try:
-        import re as _re
         # Strip markdown code fences if present
         clean = _re.sub(r'^```(?:json)?\s*', '', content, flags=_re.MULTILINE)
         clean = _re.sub(r'```\s*$', '', clean, flags=_re.MULTILINE).strip()

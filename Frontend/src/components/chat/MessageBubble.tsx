@@ -113,7 +113,7 @@ export const MessageBubble = memo(function MessageBubble({
           'w-7 h-7 rounded-full bg-[#0b0f1e] flex items-center justify-center transition-shadow duration-300 overflow-hidden',
           isStreaming ? 'avatar-streaming' : 'shadow-sm shadow-primary/20'
         )}>
-          <img src="/aionos-logo.svg" alt="Aionos" className="w-5 h-5 object-contain" />
+          <img src="/aionos.png" alt="Aionos" className="w-5 h-5 object-contain" />
         </div>
         {isStreaming && (
           <span className="absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-400 border-[1.5px] border-background animate-pulse" />

@@ -1,0 +1,227 @@
+name: Cloud Automation – CI/CD
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TRIGGER: only files inside Cloud-automation/ (or this workflow file itself).
+# This means the other team can push to the monorepo without triggering
+# backend or frontend pipelines, and vice-versa.
+# ─────────────────────────────────────────────────────────────────────────────
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - 'Cloud-automation/**'
+      - '.github/workflows/cloud-automation-ci-cd.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cloud-automation/**'
+      - '.github/workflows/cloud-automation-ci-cd.yml'
+
+env:
+  REGISTRY: ghcr.io
+  # Image name will be:  ghcr.io/<org>/<repo>/cloud-automation
+  IMAGE_NAME: ${{ github.repository }}/cloud-automation
+
+jobs:
+  # ───────────────────────────────────────────────────────────────────────────
+  # JOB 1 – Lint + Tests
+  # Fails loudly: no || true.  A red test blocks the entire pipeline.
+  # ───────────────────────────────────────────────────────────────────────────
+  test:
+    name: Lint & Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: Cloud-automation/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r Cloud-automation/requirements.txt
+
+      - name: Lint (flake8)
+        run: |
+          pip install flake8
+          flake8 Cloud-automation \
+            --max-line-length=120 \
+            --extend-ignore=E501 \
+            --count --statistics
+
+      - name: Run unit tests
+        working-directory: Cloud-automation
+        env:
+          USE_SQLITE: "true"
+        run: python -m unittest test_sso -v
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # JOB 2 – Security scan
+  # ───────────────────────────────────────────────────────────────────────────
+  security:
+    name: Security Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install scanners
+        run: pip install bandit safety
+
+      - name: Bandit static analysis
+        # -ll = medium + high severity only (not low)
+        run: bandit -r Cloud-automation -ll --exit-zero
+
+      - name: Safety dependency check
+        run: safety check -r Cloud-automation/requirements.txt --json || true
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # JOB 3 – Build & push Docker image to GitHub Container Registry
+  # Only runs on push to main (not on PRs).
+  # ───────────────────────────────────────────────────────────────────────────
+  build-push:
+    name: Build & Push Image
+    runs-on: ubuntu-latest
+    needs: [test, security]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    permissions:
+      contents: read
+      packages: write   # required to push to GHCR
+
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tags }}
+      image-digest: ${{ steps.build.outputs.digest }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata (tags, labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            # Always tag latest on main
+            type=raw,value=latest
+            # Also tag with short SHA for rollbacks: sha-abc1234
+            type=sha,prefix=sha-
+            # Tag with branch name on non-main branches
+            type=ref,event=branch
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: ./Cloud-automation
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Layer cache stored in GitHub Actions cache — speeds up subsequent builds
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Print image digest
+        run: echo "Image pushed with digest ${{ steps.build.outputs.digest }}"
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # JOB 4 – Deploy
+  # Pulls the newly pushed image on the server and restarts the container.
+  #
+  # HOW TO CONFIGURE (one-time setup by infra team):
+  #   1. Add these GitHub Secrets in Settings → Secrets → Actions:
+  #        DEPLOY_HOST        – your server IP / hostname
+  #        DEPLOY_USER        – SSH username (e.g. ubuntu)
+  #        DEPLOY_SSH_KEY     – private SSH key (RSA/ED25519, no passphrase)
+  #        CLOUD_ENV_FILE     – full contents of /etc/cloud-automation/.env
+  #                             (copy your prod .env here — kept secret)
+  #   2. On the server, run once:
+  #        echo "$CLOUD_ENV_FILE" > /etc/cloud-automation/.env
+  #        docker login ghcr.io -u <github-actor> -p <PAT>
+  #   After that, every push to main auto-deploys with zero manual steps.
+  # ───────────────────────────────────────────────────────────────────────────
+  deploy:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: build-push
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    # "production" environment enables GitHub's optional manual-approval gate.
+    # Remove the environment block if you want fully automatic deploys.
+    environment: production
+
+    steps:
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: |
+            set -e
+
+            IMAGE="ghcr.io/${{ github.repository }}/cloud-automation:latest"
+            CONTAINER="cloud-automation"
+            ENV_FILE="/etc/cloud-automation/.env"
+
+            echo "Pulling $IMAGE ..."
+            docker pull "$IMAGE"
+
+            echo "Stopping old container (if running) ..."
+            docker stop "$CONTAINER" 2>/dev/null || true
+            docker rm   "$CONTAINER" 2>/dev/null || true
+
+            echo "Starting new container ..."
+            docker run -d \
+              --name "$CONTAINER" \
+              --restart unless-stopped \
+              --env-file "$ENV_FILE" \
+              -p 9000:9000 \
+              -v cloud_jwks_data:/app/data \
+              "$IMAGE"
+
+            echo "Deploy complete. Waiting for health check..."
+            sleep 10
+            docker inspect --format='{{.State.Health.Status}}' "$CONTAINER"
+
+      - name: Remote health check
+        # Confirms the service responds after deploy.
+        # Replace DEPLOY_HOST usage with a real curl once secrets are set.
+        run: |
+          echo "Verifying health endpoint on ${{ secrets.DEPLOY_HOST }}:9000 ..."
+          curl --retry 5 --retry-delay 5 --fail \
+            "http://${{ secrets.DEPLOY_HOST }}:9000/health" \
+            && echo "Health check passed." \
+            || (echo "Health check FAILED — investigate container logs." && exit 1)
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # JOB 5 – Notify on failure (optional)
+  # Uncomment and add SLACK_WEBHOOK secret to enable Slack alerts.
+  # ───────────────────────────────────────────────────────────────────────────
+  # notify-failure:
+  #   name: Notify on Failure
+  #   runs-on: ubuntu-latest
+  #   needs: [test, security, build-push, deploy]
+  #   if: failure()
+  #   steps:
+  #     - name: Slack alert
+  #       uses: slackapi/slack-github-action@v1
+  #       with:
+  #         payload: |
+  #           {"text": "Cloud Automation deploy FAILED on commit ${{ github.sha }} by ${{ github.actor }}. Check: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"}
+  #       env:
+  #         SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK }}

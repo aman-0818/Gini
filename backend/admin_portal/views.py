@@ -2396,33 +2396,43 @@ def converter_delete(request, job_id):
 def presentation_check_access(request):
     """Check if user has access to the Presentation Creator."""
     has_access = request.user.is_superuser or getattr(request.user, 'has_presentation_creator', False)
-    from .services.gamma_service import is_gamma_available, get_gamma_status
-    from .services.pptx_generator import get_available_themes
 
-    # Check which AI engines are available
-    gpt_available = bool(
-        LLMProvider.objects.filter(
-            provider_type__in=['openai', 'azure_openai', 'azure_ai_foundry'],
-            is_active=True,
-        ).exclude(encrypted_api_key='', api_key_env_var='').exists()
-    )
-    claude_available = bool(
-        LLMProvider.objects.filter(
-            provider_type='anthropic',
-            is_active=True,
-        ).exclude(encrypted_api_key='', api_key_env_var='').exists()
-    )
+    try:
+        from .services.gamma_service import is_gamma_available
+        from .services.pptx_generator import get_available_themes
 
-    return Response({
-        'has_access': has_access,
-        'engines': {
-            'gpt': gpt_available,
-            'claude': claude_available,
-            'gamma': is_gamma_available(),
-        },
-        'themes': get_available_themes() if has_access else [],
-        'pro_available': gpt_available and claude_available,
-    })
+        # Check which AI engines are available
+        gpt_available = bool(
+            LLMProvider.objects.filter(
+                provider_type__in=['openai', 'azure_openai', 'azure_ai_foundry'],
+                is_active=True,
+            ).exclude(encrypted_api_key='', api_key_env_var='').exists()
+        )
+        claude_available = bool(
+            LLMProvider.objects.filter(
+                provider_type='anthropic',
+                is_active=True,
+            ).exclude(encrypted_api_key='', api_key_env_var='').exists()
+        )
+
+        return Response({
+            'has_access': has_access,
+            'engines': {
+                'gpt': gpt_available,
+                'claude': claude_available,
+                'gamma': is_gamma_available(),
+            },
+            'themes': get_available_themes() if has_access else [],
+            'pro_available': gpt_available and claude_available,
+        })
+    except Exception as e:
+        logger.exception("presentation_check_access failed")
+        return Response({
+            'has_access': has_access,
+            'engines': {'gpt': False, 'claude': False, 'gamma': False},
+            'themes': [],
+            'pro_available': False,
+        })
 
 
 @api_view(['POST'])
@@ -2536,19 +2546,39 @@ def presentation_create(request):
     job.title = title
     job.save(update_fields=['title'])
 
-    # FIX (Synchronous LLM calls + ThreadPoolExecutor):
-    # Old approach: _presentation_executor.submit(_generate)
-    #   - Ran in-process background thread (ThreadPoolExecutor)
-    #   - Thread pool was NOT shared across Django instances
-    #   - Job was lost if backend restarted during generation
-    #
-    # New approach: Celery task via Redis broker
-    #   - Runs in separate celery-worker process (see docker-compose.yml)
-    #   - Shared across all backend instances — one job queue, many workers
-    #   - Job survives backend restarts (persisted in Redis until worker picks it up)
-    #   - Worker can be scaled independently: add more celery-worker containers
+    # Dispatch: try Celery first (production), fall back to daemon thread (local dev).
+    # Celery requires Redis running; the thread fallback works with just Django.
+    import threading
     from .tasks import generate_presentation_task
-    generate_presentation_task.delay(job.pk)
+
+    dispatched = False
+    try:
+        generate_presentation_task.delay(job.pk)
+        dispatched = True
+    except Exception:
+        logger.warning(
+            "Celery unavailable for job %d — falling back to background thread", job.pk
+        )
+
+    if not dispatched:
+        try:
+            t = threading.Thread(
+                target=generate_presentation_task.apply,
+                kwargs={'args': [job.pk]},
+                daemon=True,
+                name=f"pres-job-{job.pk}",
+            )
+            t.start()
+            dispatched = True
+        except Exception as e:
+            logger.exception("Thread fallback also failed for job %d", job.pk)
+            job.status = 'failed'
+            job.error_message = f"Failed to start generation: {str(e)[:200]}"
+            job.save(update_fields=['status', 'error_message'])
+            return Response(
+                {'error': 'Failed to start presentation generation. Please try again.'},
+                status=500,
+            )
 
     return Response({
         'job': PresentationJobSerializer(job, context={'request': request}).data,
@@ -2587,20 +2617,49 @@ def presentation_history(request):
 @api_view(['GET'])
 @permission_classes([permissions.IsAuthenticated])
 def presentation_download(request, job_id):
-    """Get download URL for a completed presentation."""
+    """Stream a completed PPTX file directly (Pro) or return Gamma export URL (Gini Pro)."""
+    import os
+    import re
+    from django.http import FileResponse
+
     user = request.user
     try:
         job = PresentationJob.objects.get(pk=job_id, user=user, status='completed')
     except PresentationJob.DoesNotExist:
         return Response({'error': 'Presentation not found or not ready'}, status=404)
 
+    # Pro tier — stream the binary file directly so it works with any DEBUG/nginx setup
     if job.pptx_file:
-        url = request.build_absolute_uri(job.pptx_file.url)
-        return Response({'download_url': url, 'title': job.title})
-    elif job.gamma_url:
-        return Response({'download_url': job.gamma_url, 'title': job.title})
+        try:
+            file_path = job.pptx_file.path
+        except NotImplementedError:
+            # Remote storage (S3 etc.) — fall back to URL redirect
+            return Response({'download_url': request.build_absolute_uri(job.pptx_file.url),
+                             'title': job.title})
 
-    return Response({'error': 'No file available'}, status=404)
+        if not os.path.exists(file_path):
+            logger.error("PPTX file missing on disk for job %d: %s", job_id, file_path)
+            return Response({'error': 'File not found on server. It may have been deleted.'}, status=404)
+
+        safe_title = re.sub(r'[^\w\s-]', '', job.title or 'presentation')[:60].strip() or 'presentation'
+        filename = f"{safe_title}.pptx"
+
+        try:
+            return FileResponse(
+                open(file_path, 'rb'),
+                content_type='application/vnd.openxmlformats-officedocument.presentationml.presentation',
+                as_attachment=True,
+                filename=filename,
+            )
+        except Exception as e:
+            logger.error("FileResponse failed for job %d: %s", job_id, e)
+            return Response({'error': 'Failed to serve file'}, status=500)
+
+    # Gini Pro tier — return the Gamma export/download URL
+    if job.export_url:
+        return Response({'download_url': job.export_url, 'title': job.title})
+
+    return Response({'error': 'No file available for download'}, status=404)
 
 
 @api_view(['DELETE'])

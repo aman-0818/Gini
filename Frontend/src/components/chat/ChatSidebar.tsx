@@ -170,7 +170,12 @@ export function ChatSidebar({ chats, onNewChat, onDeleteChat, onRenameChat, user
       const { access_token: hs256Token } = await ssoResp.json() as { access_token: string };
       if (!hs256Token) throw new Error('No access token from SSO bridge');
 
-      cloudWindow.location.href = `/cloud-portal/?sso_token=${encodeURIComponent(hs256Token)}`;
+      // VITE_CLOUD_PORTAL_URL  → set in Frontend/.env.local for dev (http://localhost:5174)
+      // Falls back to same-origin /cloud-portal/ for production (nginx routes it there).
+      const cloudPortalBase =
+        (import.meta.env.VITE_CLOUD_PORTAL_URL as string | undefined)?.replace(/\/$/, '')
+        || `${window.location.origin}/cloud-portal`;
+      cloudWindow.location.href = `${cloudPortalBase}/?sso_token=${encodeURIComponent(hs256Token)}`;
 
     } catch (err) {
       console.error('Cloud automation SSO failed:', err);

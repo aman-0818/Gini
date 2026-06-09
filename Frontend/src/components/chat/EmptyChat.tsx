@@ -27,7 +27,7 @@ export function EmptyChat({ onSelectPrompt }: EmptyChatProps) {
           <div className="relative inline-flex mb-5">
             <div className="absolute inset-0 rounded-full bg-primary/12 blur-2xl scale-[2] animate-pulse" />
             <div className="relative w-16 h-16 rounded-full bg-[#0b0f1e] flex items-center justify-center shadow-lg shadow-primary/20 ring-1 ring-primary/15">
-              <img src="/aionos-logo.svg" alt="Aionos" className="w-11 h-11 object-contain drop-shadow-lg" />
+              <img src="/aionos.png" alt="Aionos" className="w-11 h-11 object-contain drop-shadow-lg" />
             </div>
           </div>
 

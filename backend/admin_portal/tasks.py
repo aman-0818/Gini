@@ -82,7 +82,7 @@ def generate_presentation_task(self, job_id: int):
     prompt = job.prompt
     quality_tier = job.quality_tier
     slide_count = job.slide_count or 10
-    theme = job.pptx_theme or ''
+    theme = job.theme or ''
     document_context = job.document_context or None
 
     logger.info(
@@ -168,15 +168,22 @@ def generate_presentation_task(self, job_id: int):
             )
 
             pptx_path = result.get('pptx_path', '')
-            if pptx_path:
-                full_path = os.path.join(settings.MEDIA_ROOT, pptx_path)
-                if os.path.exists(full_path):
-                    with open(full_path, 'rb') as f:
-                        job.pptx_file.save(
-                            os.path.basename(pptx_path),
-                            ContentFile(f.read()),
-                            save=False,
-                        )
+            if not pptx_path:
+                raise ValueError("Presentation generation returned no pptx_path")
+
+            full_path = os.path.join(settings.MEDIA_ROOT, pptx_path)
+            if not os.path.exists(full_path):
+                raise FileNotFoundError(
+                    f"PPTX file missing after generation: {full_path}. "
+                    "Check MEDIA_ROOT permissions and disk space."
+                )
+
+            with open(full_path, 'rb') as f:
+                job.pptx_file.save(
+                    os.path.basename(pptx_path),
+                    ContentFile(f.read()),
+                    save=False,
+                )
 
             job.pptx_theme = result.get('theme', '')
             job.style_suggestions = result.get('style_suggestions', [])

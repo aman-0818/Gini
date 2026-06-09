@@ -73,7 +73,7 @@ export function LoginPage() {
         <div className="lp-brand-inner">
           {/* ── AionosGini Logo ── */}
           <div className="lp-logo-wrap">
-            <img src="/aionos-logo.svg" alt="Aionos" className="lp-logo-img" />
+            <img src="/aionos.png" alt="Aionos" className="lp-logo-img" />
             <div className="lp-logo-text">
               <span className="lp-logo-aionos">Aionos</span><span className="lp-logo-gini">Gini</span>
             </div>
@@ -112,7 +112,7 @@ export function LoginPage() {
 
           {/* Mobile-only logo */}
           <div className="lp-mobile-logo">
-            <img src="/aionos-logo.svg" alt="Aionos" className="lp-logo-img-sm" />
+            <img src="/aionos.png" alt="Aionos" className="lp-logo-img-sm" />
             <span className="lp-logo-aionos">Aionos</span><span className="lp-logo-gini">Gini</span>
           </div>
 

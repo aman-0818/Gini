@@ -223,19 +223,39 @@ export default function PresentationCreator() {
   };
 
   const handleDownload = async (job: PresentationJob) => {
+    // Gini Pro: open Gamma export URL directly in a new tab
+    if (job.quality_tier === 'gini_pro' && job.export_url) {
+      window.open(job.export_url, '_blank');
+      return;
+    }
+
     try {
-      if (job.quality_tier === 'gini_pro' && job.export_url) {
-        window.open(job.export_url, '_blank');
-        return;
-      }
-      const data = await apiService.downloadPresentation(job.id);
-      if (data.download_url) {
+      const result = await apiService.downloadPresentation(job.id);
+
+      if ('blob' in result) {
+        // Pro tier: binary stream from backend
+        const blobUrl = URL.createObjectURL(result.blob);
         const a = document.createElement('a');
-        a.href = data.download_url;
-        a.download = `${data.title || 'presentation'}.pptx`;
-        document.body.appendChild(a); a.click(); document.body.removeChild(a);
+        a.href = blobUrl;
+        a.download = result.filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(blobUrl);
+      } else if (result.download_url) {
+        // Fallback: URL-based download (remote storage / Gamma)
+        const a = document.createElement('a');
+        a.href = result.download_url;
+        a.download = `${result.title || 'presentation'}.pptx`;
+        a.target = '_blank';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
       }
-    } catch (e) { console.error(e); }
+    } catch (err: any) {
+      console.error('Download error:', err);
+      setError(err.message || 'Download failed. Please try again.');
+    }
   };
 
   const handleDelete = async (jobId: number) => {

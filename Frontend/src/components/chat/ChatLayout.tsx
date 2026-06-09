@@ -43,6 +43,14 @@ export function ChatLayout() {
   const [showNotifDropdown, setShowNotifDropdown] = useState(false);
   const sseRef = useRef<EventSource | null>(null);
 
+  const loadNotifications = useCallback(async () => {
+    try {
+      const data = await apiService.getCloudNotifications();
+      setNotifications(data.notifications ?? []);
+      setUnreadCount(data.unread_count ?? 0);
+    } catch { /* ignore */ }
+  }, []);
+
   const handleMarkAllRead = async () => {
     try {
       await apiService.markAllCloudNotificationsRead();
